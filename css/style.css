@@ -326,6 +326,8 @@ dialog h2 { margin-bottom: 16px; }
   #toast { bottom: 32px; }
 }
 @media (max-width: 480px) {
+  .result .controls .seg:last-child { display: flex; width: 100%; }
+  .result .controls .seg:last-child button { flex: 1; padding: 6px 4px; }
   .two .stepper { grid-template-columns: 40px 1fr 40px; gap: 4px; }
   .two .stepper button { height: 40px; margin-top: 4px; }
 }
