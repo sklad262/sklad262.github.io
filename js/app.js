@@ -1,13 +1,13 @@
 'use strict';
 /* Остаток — учёт штук: приход, списание, продажи, долги, выписка.
-   Все данные лежат в браузере (localStorage, ключ KEY). Сервера нет.
+   Считаем только штуки: цен, сумм и прибыли в приложении нет.
+   Данные лежат в браузере (localStorage, ключ KEY) и в фоне уходят на сервер.
    Операция (ops[]):
-     in       { qty, cost }                       — приход, cost = закупочная цена за шт
-     writeoff { qty, reason }                     — списание (не на продажу)
-     sale     { qty, base, disc, price, pay, note, payments[] }
-              price = цена за шт после скидки; pay = card | cash | debt;
-              payments = возвраты долга [{ id, date, amount, pay }]
-   Себестоимость — средневзвешенная, пересчитывается в derive() при каждом изменении. */
+     in       { qty }                    — приход
+     writeoff { qty, reason }            — списание (не на продажу)
+     sale     { qty, pay, note, payments[] }
+              pay = card | cash | debt; долг — просто статус: возвращён, если в payments есть запись на все штуки
+   Поля cost, base, disc, price остались в записях нулями — их ждёт таблица на сервере. */
 
 const KEY = 'ostatok.v1';
 const VERSION = '1.0';
@@ -47,9 +47,9 @@ const ic = n => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">${ICON[n
 function fresh() {
   return {
     v: 1,
-    settings: { currency: 'грн', discount: 10, lowStock: 10, debtDays: 14, pin: null, hide: false, mode: 'net', theme: 'auto' },
+    settings: { lowStock: 10, debtDays: 14, pin: null, theme: 'auto' },
     // У стартового товара постоянный id и пустая метка времени: на новом устройстве он не затрёт товар с сервера
-    products: [{ id: 'p1', name: 'Товар', price: 500, u: '' }],
+    products: [{ id: 'p1', name: 'Товар', price: 0, u: '' }],
     ops: [],
     gone: { products: {}, ops: {} },                 // удалённые записи: id → время удаления (нужно серверу)
     sync: { url: '', token: '', last: '', at: '' },  // подключение к серверу; last — время последнего удачного обмена
@@ -85,26 +85,20 @@ function save() {
   scheduleSync();
 }
 
-/* Пересчёт остатков и себестоимости. Проходим операции по порядку дат. */
+/* Пересчёт остатков. Проходим операции по порядку дат. */
+// Возврат долга считаем в штуках; старые записи с суммой переводим в штуки по цене сделки
+const payQty = (op, p) => p.qty != null ? p.qty : op.price > 0 ? Math.round((p.amount || 0) / op.price) : 0;
 function derive() {
   const stock = {};
-  for (const p of state.products) stock[p.id] = { qty: 0, avg: 0, lastCost: 0 };
+  for (const p of state.products) stock[p.id] = { qty: 0 };
   const sorted = [...state.ops].sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.ts - b.ts);
   for (const op of sorted) {
-    const s = stock[op.productId] || (stock[op.productId] = { qty: 0, avg: 0, lastCost: 0 });
-    if (op.type === 'in') {
-      s.avg = s.qty > 0 ? (s.qty * s.avg + op.qty * op.cost) / (s.qty + op.qty) : op.cost;
-      s.qty += op.qty; s.lastCost = op.cost;
-      op._sum = op.qty * op.cost;
-    } else {
-      op._cogs = s.avg * op.qty;
-      s.qty -= op.qty;
-      if (op.type === 'sale') {
-        op._total = op.price * op.qty;
-        op._profit = op._total - op._cogs;
-        op._paid = (op.payments || []).reduce((a, p) => a + p.amount, 0);
-        op._left = op.pay === 'debt' ? Math.max(0, op._total - op._paid) : 0;
-      }
+    const s = stock[op.productId] || (stock[op.productId] = { qty: 0 });
+    if (op.type === 'in') { s.qty += op.qty; continue; }
+    s.qty -= op.qty;
+    if (op.type === 'sale') {
+      op._paid = Math.min(op.qty, (op.payments || []).reduce((a, p) => a + payQty(op, p), 0));
+      op._left = op.pay === 'debt' && op._paid < op.qty ? op.qty : 0;   // долг либо возвращён целиком, либо нет
     }
   }
   return { stock, sorted };
@@ -115,38 +109,32 @@ const product = id => state.products.find(p => p.id === id);
 const inScope = (op, pid) => !pid || pid === 'all' || op.productId === pid;
 
 function stats(from, to, pid) {
-  const r = { qty: 0, revenue: 0, cogs: 0, card: 0, cash: 0, debt: 0, deals: 0, inQty: 0, inSum: 0, offQty: 0, offSum: 0, reasons: {} };
+  const r = { qty: 0, card: 0, cash: 0, debt: 0, deals: 0, inQty: 0, offQty: 0, reasons: {} };
   for (const op of state.ops) {
     if (op.date < from || op.date > to || !inScope(op, pid)) continue;
-    if (op.type === 'in') { r.inQty += op.qty; r.inSum += op._sum; }
+    if (op.type === 'in') r.inQty += op.qty;
     else if (op.type === 'writeoff') {
-      r.offQty += op.qty; r.offSum += op._cogs;
+      r.offQty += op.qty;
       const k = op.reason || 'Другое';
       r.reasons[k] = (r.reasons[k] || 0) + op.qty;
     } else {
-      r.deals++; r.qty += op.qty; r.revenue += op._total; r.cogs += op._cogs;
-      if (op.pay === 'debt') {
-        for (const p of op.payments || []) r[p.pay] += p.amount;
-        r.debt += op._left;
-      } else r[op.pay] += op._total;
+      r.deals++; r.qty += op.qty;
+      r[op.pay] += op.qty;
     }
   }
-  r.profit = r.revenue - r.cogs - r.offSum;
   return r;
 }
 function scopeStock(pid) {
   const ps = pid === 'all' ? state.products : [product(pid)].filter(Boolean);
-  let qty = 0, rev = 0, cost = 0;
-  for (const p of ps) { const s = D.stock[p.id]; const q = Math.max(0, s.qty); qty += s.qty; rev += q * p.price; cost += q * s.avg; }
-  return { qty, rev, profit: rev - cost };
+  return { qty: ps.reduce((a, p) => a + D.stock[p.id].qty, 0) };
 }
+const ALL = ['0000-01-01', '9999-12-31'];
 const openDebts = pid => D.sorted.filter(o => o.type === 'sale' && o.pay === 'debt' && o._left > 0 && inScope(o, pid));
 
 /* ── Формат ── */
 const nf = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 });
 const num = n => nf.format(Math.round(n));
-const money = n => state.settings.hide ? '•••' : `${num(n)} ${esc(state.settings.currency)}`;
-const signed = n => state.settings.hide ? '•••' : `${n > 0 ? '+' : n < 0 ? '−' : ''}${num(Math.abs(n))} ${esc(state.settings.currency)}`;
+const pcs = n => `${num(n)} шт`;
 function fmtDate(s, long) {
   const d = parse(s), y = d.getFullYear() !== new Date().getFullYear() ? ' ' + d.getFullYear() : '';
   return `${d.getDate()} ${(long ? MON_GEN : MON)[d.getMonth()]}${y}`;
@@ -212,17 +200,17 @@ const VIEWS = [['home', 'Главная'], ['stock', 'Приход'], ['sales', 
 const ui = {
   view: 'home', scope: state.products.length > 1 ? 'all' : state.products[0].id,
   homePeriod: 'month', stockTab: 'in', salesFilter: 'all',
-  rep: { type: 'month', anchor: today(), custom: [addDays(today(), -29), today()], metric: 'revenue' },
+  rep: { type: 'month', anchor: today(), custom: [addDays(today(), -29), today()] },
   sale: null, inForm: null, offForm: null,
 };
 function formProduct() { return ui.scope !== 'all' && product(ui.scope) ? ui.scope : state.products[0].id; }
 function resetSale(keep) {
   const pid = keep && product(keep.pid) ? keep.pid : formProduct();
-  ui.sale = { pid, qty: 1, base: product(pid).price, disc: false, pay: keep ? keep.pay : 'card', note: '', date: today() };
+  ui.sale = { pid, qty: 1, pay: keep ? keep.pay : 'card', note: '', date: today() };
 }
 function resetStockForms() {
   const pid = formProduct();
-  ui.inForm = { pid, qty: '', cost: D.stock[pid].lastCost || '', date: today() };
+  ui.inForm = { pid, qty: '', date: today() };
   ui.offForm = { pid, qty: 1, reason: REASONS[0], date: today() };
 }
 resetSale(); resetStockForms();
@@ -239,18 +227,18 @@ const prodName = op => state.products.length > 1 ? ` · ${esc(product(op.product
 function opRow(op) {
   const st = state.settings;
   if (op.type === 'in') return `<button class="op" data-act="edit" data-id="${op.id}"><span class="mark">+</span>
-    <span><span class="t">Приход · ${num(op.qty)} шт${prodName(op)}</span><br><span class="s">${fmtDate(op.date)} · по ${money(op.cost)}</span></span>
-    <span class="r"><b>${money(op._sum)}</b><span>закупка</span></span></button>`;
+    <span><span class="t">Приход${prodName(op)}</span><br><span class="s">${fmtDate(op.date)}</span></span>
+    <span class="r"><b>+${pcs(op.qty)}</b></span></button>`;
   if (op.type === 'writeoff') return `<button class="op" data-act="edit" data-id="${op.id}"><span class="mark">×</span>
-    <span><span class="t">Списание · ${num(op.qty)} шт${prodName(op)}</span><br><span class="s">${fmtDate(op.date)} · ${esc(op.reason || 'без причины')}</span></span>
-    <span class="r"><b>${signed(-op._cogs)}</b><span>потеря</span></span></button>`;
+    <span><span class="t">Списание${prodName(op)}</span><br><span class="s">${fmtDate(op.date)} · ${esc(op.reason || 'без причины')}</span></span>
+    <span class="r"><b>−${pcs(op.qty)}</b></span></button>`;
   const debt = op.pay === 'debt', open = debt && op._left > 0;
   const late = open && daysBetween(op.date, today()) > st.debtDays;
-  const tag = open ? ` <span class="badge ${late ? 'late' : 'debt'}">ДОЛГ${op._paid ? ' ' + money(op._left) : ''}</span>` : debt ? ' <span class="badge ok">долг возвращён</span>' : '';
-  const sub = [fmtDate(op.date), debt ? (op.note ? esc(op.note) : 'в долг') : PAY[op.pay].toLowerCase(), op.disc ? `−${op.disc}%` : ''].filter(Boolean).join(' · ');
+  const tag = open ? ` <span class="badge ${late ? 'late' : 'debt'}">ДОЛГ</span>` : debt ? ' <span class="badge ok">долг возвращён</span>' : '';
+  const sub = [fmtDate(op.date), debt ? (op.note ? esc(op.note) : 'в долг') : PAY[op.pay].toLowerCase()].filter(Boolean).join(' · ');
   return `<button class="op ${open ? 'debt' : ''}" data-act="edit" data-id="${op.id}"><span class="mark">−</span>
-    <span><span class="t">Продажа · ${num(op.qty)} шт${prodName(op)}${tag}</span><br><span class="s">${sub}</span></span>
-    <span class="r"><b>${money(op._total)}</b><span class="${op._profit < 0 ? 'down' : ''}">${signed(op._profit)}</span></span></button>`;
+    <span><span class="t">Продажа${prodName(op)}${tag}</span><br><span class="s">${sub}</span></span>
+    <span class="r"><b>${pcs(op.qty)}</b></span></button>`;
 }
 function opList(ops, withDays) {
   if (!ops.length) return '<div class="empty">Пока пусто</div>';
@@ -262,25 +250,21 @@ function opList(ops, withDays) {
     if (o.date === day) continue;
     day = o.date;
     const g = groups[day], sales = g.filter(x => x.type === 'sale');
-    const sum = sales.reduce((a, x) => a + x._total, 0), q = sales.reduce((a, x) => a + x.qty, 0);
-    html += `<div class="day"><span>${dayTitle(day)}</span><span>${sales.length ? `${num(q)} шт · ${money(sum)}` : ''}</span></div><div class="ops">${g.map(opRow).join('')}</div>`;
+    const q = sales.reduce((a, x) => a + x.qty, 0);
+    html += `<div class="day"><span>${dayTitle(day)}</span><span>${sales.length ? `продано ${pcs(q)}` : ''}</span></div><div class="ops">${g.map(opRow).join('')}</div>`;
   }
   return html;
 }
 
-/* Форма продажи — «карточка сделки»: сразу видно сумму и прибыль. */
+/* Форма продажи: штуки, способ оплаты, дата. */
 function saleForm() {
-  const f = ui.sale, d = state.settings.discount;
+  const f = ui.sale;
   return `<form class="form" data-form="sale" autocomplete="off">
     ${productSelect('pid', f.pid)}
-    <div class="two">
-      <label class="field"><span>Сколько штук</span>
-        <div class="stepper"><button type="button" data-act="step" data-d="-1" aria-label="Меньше">−</button>
-        <input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${f.qty}" required>
-        <button type="button" data-act="step" data-d="1" aria-label="Больше">+</button></div></label>
-      <label class="field"><span>Цена за шт</span><div class="suffix"><input name="base" type="number" inputmode="decimal" min="0" step="any" value="${f.base}" required><i>${esc(state.settings.currency)}</i></div></label>
-    </div>
-    <label class="check"><input type="checkbox" name="disc" ${f.disc ? 'checked' : ''}> Скидка ${d}%</label>
+    <label class="field"><span>Сколько штук</span>
+      <div class="stepper"><button type="button" data-act="step" data-d="-1" aria-label="Меньше">−</button>
+      <input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${f.qty}" required>
+      <button type="button" data-act="step" data-d="1" aria-label="Больше">+</button></div></label>
     <div class="field"><span>Оплата</span><div class="seg full">
       ${['card', 'cash', 'debt'].map(p => `<label class="${p}"><input type="radio" name="pay" value="${p}" ${f.pay === p ? 'checked' : ''}><span>${PAY[p]}</span></label>`).join('')}
     </div></div>
@@ -292,18 +276,12 @@ function saleForm() {
 }
 function dealOut() {
   const f = ui.sale, el = $('#dealOut'); if (!el) return;
-  const qty = Math.max(0, Math.floor(+f.qty || 0)), base = Math.max(0, +f.base || 0);
-  const pct = f.disc ? state.settings.discount : 0;
-  const price = Math.round(base * (100 - pct)) / 100;
-  const total = price * qty, s = D.stock[f.pid], cogs = s.avg * qty, profit = total - cogs;
-  const known = s.avg > 0;
+  const qty = Math.max(0, Math.floor(+f.qty || 0)), s = D.stock[f.pid];
   const over = qty > s.qty;
-  el.innerHTML = `<div class="deal-out ${f.pay === 'debt' ? 'debt' : ''} ${known && profit < 0 ? 'minus' : ''}">
-    <div class="line"><span class="eyebrow">${f.pay === 'debt' ? 'В долг' : 'К оплате'}</span><span class="sum">${pct ? `<s>${num(base * qty)}</s>` : ''}${money(total)}</span></div>
-    <div class="line"><span class="small">Прибыль со сделки</span><span class="profit ${profit < 0 ? 'down' : 'up'}">${known ? signed(profit) : 'нет закупочной цены'}</span></div>
-    ${pct ? `<div class="line"><span class="small">Скидка</span><span class="small">${signed(-(base * qty - total))}</span></div>` : ''}
-    ${known && profit < 0 ? '<div class="small down">Продажа ниже закупочной цены</div>' : ''}
-    ${over ? `<div class="small down">В наличии только ${num(Math.max(0, s.qty))} шт</div>` : ''}
+  el.innerHTML = `<div class="deal-out ${f.pay === 'debt' ? 'debt' : ''}">
+    <div class="line"><span class="eyebrow">${f.pay === 'debt' ? 'В долг' : 'Продаём'}</span><span class="sum">${pcs(qty)}</span></div>
+    ${over ? `<div class="small down">В наличии только ${pcs(Math.max(0, s.qty))}</div>`
+      : `<div class="line"><span class="small">Останется в наличии</span><span class="small">${pcs(s.qty - qty)}</span></div>`}
   </div>`;
 }
 
@@ -313,8 +291,8 @@ function viewHome() {
   const st = state.settings, sc = scopeStock(ui.scope), p = ui.scope === 'all' ? null : product(ui.scope);
   const low = sc.qty <= st.lowStock;
   const [from, to] = range(ui.homePeriod, today());
-  const s = stats(from, to, ui.scope), net = st.mode === 'net';
-  const debts = openDebts(ui.scope), debtSum = debts.reduce((a, o) => a + o._left, 0);
+  const s = stats(from, to, ui.scope), all = stats(ALL[0], ALL[1], ui.scope);
+  const debts = openDebts(ui.scope), debtQty = debts.reduce((a, o) => a + o._left, 0);
   const pl = HOME_PERIODS.find(x => x[0] === ui.homePeriod)[1].toLowerCase();
   const recent = D.sorted.filter(o => inScope(o, ui.scope)).slice(-6).reverse();
   const many = ui.scope === 'all' && state.products.length > 1;
@@ -323,27 +301,26 @@ function viewHome() {
       <div class="eyebrow">В наличии${p && state.products.length > 1 ? ' · ' + esc(p.name) : ''}${low && state.ops.length ? ' <span class="badge warn">заканчивается</span>' : ''}</div>
       <div class="mega ${low && state.ops.length ? 'low' : ''}">${num(sc.qty)}<span class="unit">шт</span></div>
       ${state.ops.length
-        ? `<p class="lead">Если продать остаток${p ? ` по ${money(p.price)}` : ''}, выйдет <b>${money(sc.rev)}</b>, из них прибыль примерно <b>${money(sc.profit)}</b>.</p>`
-        : '<p class="lead">Начни с прихода: укажи, сколько штук пришло и почём они куплены. После этого можно продавать.</p>'}
+        ? `<p class="lead">За всё время пришло <b>${pcs(all.inQty)}</b>, продано <b>${pcs(all.qty)}</b>, списано <b>${pcs(all.offQty)}</b>.</p>`
+        : '<p class="lead">Начни с прихода: укажи, сколько штук пришло. После этого можно продавать.</p>'}
       <div class="hero-actions"><a class="btn" href="#stock" data-act="go-in">+ Приход</a><a class="btn outline" href="#stock" data-act="go-off">Списать</a></div>
-      ${many ? `<div class="rows" style="margin-top:20px">${state.products.map(x => `<div><span>${esc(x.name)} <span class="muted">· ${money(x.price)}</span></span><b>${num(D.stock[x.id].qty)} шт</b></div>`).join('')}</div>` : ''}
+      ${many ? `<div class="rows" style="margin-top:20px">${state.products.map(x => `<div><span>${esc(x.name)}</span><b>${pcs(D.stock[x.id].qty)}</b></div>`).join('')}</div>` : ''}
     </div>
     <div class="card outlined"><div class="card-head"><h2>Продажа</h2></div>${saleForm()}</div>
   </section>
   <section class="split">
     <div class="card dark result">
       <div class="controls">
-        <div class="seg">${[['net', 'Чистыми'], ['gross', 'Грязными']].map(([k, t]) => `<button data-act="mode" data-v="${k}" class="${st.mode === k ? 'on' : ''}">${t}</button>`).join('')}</div>
         <div class="seg">${HOME_PERIODS.map(([k, t]) => `<button data-act="home-period" data-v="${k}" class="${ui.homePeriod === k ? 'on' : ''}">${t}</button>`).join('')}</div>
       </div>
-      <div class="big">${net ? signed(s.profit) : money(s.revenue)}</div>
-      <div class="sub">${net ? `Прибыль, ${pl}: выручка ${money(s.revenue)} минус закупка проданного ${money(s.cogs)}${s.offSum ? ` и списания ${money(s.offSum)}` : ''}` : `Выручка, ${pl}: всё, что продано, без вычета закупки`}</div>
+      <div class="big">${pcs(s.qty)}</div>
+      <div class="sub">Продано, ${pl}: ${num(s.deals)} ${plural(s.deals, 'сделка', 'сделки', 'сделок')}</div>
     </div>
     <div class="tiles">
-      <div class="tile"><div class="eyebrow">Продано</div><div class="v">${num(s.qty)} шт</div><div class="d">${num(s.deals)} ${plural(s.deals, 'сделка', 'сделки', 'сделок')}, ${pl}</div></div>
-      <a class="tile ${debtSum ? 'peach' : ''}" href="#debts" style="text-decoration:none"><div class="eyebrow">В долгах</div><div class="v">${money(debtSum)}</div><div class="d">${debts.length ? `${debts.length} ${plural(debts.length, 'долг', 'долга', 'долгов')} не возвращено` : 'долгов нет'}</div></a>
-      <div class="tile"><div class="eyebrow">На карту</div><div class="v">${money(s.card)}</div><div class="d">${pl}</div></div>
-      <div class="tile"><div class="eyebrow">Наличными</div><div class="v">${money(s.cash)}</div><div class="d">${pl}</div></div>
+      <div class="tile"><div class="eyebrow">На карту</div><div class="v">${pcs(s.card)}</div><div class="d">${pl}</div></div>
+      <div class="tile"><div class="eyebrow">Наличными</div><div class="v">${pcs(s.cash)}</div><div class="d">${pl}</div></div>
+      <a class="tile ${debtQty ? 'peach' : ''}" href="#debts" style="text-decoration:none"><div class="eyebrow">В долгах</div><div class="v">${pcs(debtQty)}</div><div class="d">${debts.length ? `${debts.length} ${plural(debts.length, 'долг', 'долга', 'долгов')} не возвращено` : 'долгов нет'}</div></a>
+      <div class="tile"><div class="eyebrow">Списано</div><div class="v">${pcs(s.offQty)}</div><div class="d">${pl}</div></div>
     </div>
   </section>
   <section class="card"><div class="card-head"><h2>Последние операции</h2><a class="btn small" href="#report">Выписка</a></div>${opList(recent)}</section>`;
@@ -351,15 +328,12 @@ function viewHome() {
 
 function viewStock() {
   const tab = ui.stockTab, fi = ui.inForm, fo = ui.offForm;
-  const pid = tab === 'in' ? fi.pid : fo.pid, s = D.stock[pid];
+  const pid = tab === 'in' ? fi.pid : fo.pid, s = D.stock[pid], all = stats(ALL[0], ALL[1], pid);
   const list = D.sorted.filter(o => o.type !== 'sale' && inScope(o, ui.scope)).reverse();
   const form = tab === 'in'
     ? `<form class="form" data-form="in" autocomplete="off">
         ${productSelect('pid', fi.pid)}
-        <div class="two">
-          <label class="field"><span>Штук пришло</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${fi.qty}" placeholder="100" required></label>
-          <label class="field"><span>Закупка за шт</span><div class="suffix"><input name="cost" type="number" inputmode="decimal" min="0" step="any" value="${fi.cost}" placeholder="300" required><i>${esc(state.settings.currency)}</i></div></label>
-        </div>
+        <label class="field"><span>Штук пришло</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${fi.qty}" placeholder="100" required></label>
         <label class="field"><span>Дата</span><input name="date" type="date" value="${fi.date}" max="${today()}" required></label>
         <div id="inOut"></div>
         <button class="btn primary wide">Добавить приход</button>
@@ -381,8 +355,8 @@ function viewStock() {
       ${form}
     </div>
     <div class="tiles">
-      <div class="tile dark"><div class="eyebrow">В наличии</div><div class="v">${num(s.qty)} шт</div><div class="d" style="color:inherit;opacity:.75">${esc(product(pid).name)}</div></div>
-      <div class="tile"><div class="eyebrow">Средняя закупка</div><div class="v">${s.avg ? money(s.avg) : '—'}</div><div class="d">за штуку, по всем партиям</div></div>
+      <div class="tile dark"><div class="eyebrow">В наличии</div><div class="v">${pcs(s.qty)}</div><div class="d" style="color:inherit;opacity:.75">${esc(product(pid).name)}</div></div>
+      <div class="tile"><div class="eyebrow">Пришло всего</div><div class="v">${pcs(all.inQty)}</div><div class="d">списано ${pcs(all.offQty)}</div></div>
     </div>
   </section>
   <section class="card"><div class="card-head"><h2>Приходы и списания</h2></div>${opList(list, true)}</section>`;
@@ -390,13 +364,12 @@ function viewStock() {
 function stockOut() {
   const el = $('#inOut'); if (!el) return;
   if (ui.stockTab === 'in') {
-    const q = Math.max(0, Math.floor(+ui.inForm.qty || 0)), c = Math.max(0, +ui.inForm.cost || 0), p = product(ui.inForm.pid);
-    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Сумма закупки</span><span class="sum">${money(q * c)}</span></div>
-      <div class="line"><span class="small">Прибыль, если продать по ${money(p.price)}</span><span class="profit ${p.price < c ? 'down' : 'up'}">${signed(q * (p.price - c))}</span></div></div>`;
+    const q = Math.max(0, Math.floor(+ui.inForm.qty || 0)), s = D.stock[ui.inForm.pid];
+    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Станет в наличии</span><span class="sum">${pcs(s.qty + q)}</span></div></div>`;
   } else {
     const q = Math.max(0, Math.floor(+ui.offForm.qty || 0)), s = D.stock[ui.offForm.pid];
-    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Потеря по закупке</span><span class="sum">${money(q * s.avg)}</span></div>
-      ${q > s.qty ? `<div class="small down">В наличии только ${num(Math.max(0, s.qty))} шт</div>` : `<div class="small">Останется ${num(s.qty - q)} шт</div>`}</div>`;
+    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Списываем</span><span class="sum">${pcs(q)}</span></div>
+      ${q > s.qty ? `<div class="small down">В наличии только ${pcs(Math.max(0, s.qty))}</div>` : `<div class="small">Останется ${pcs(s.qty - q)}</div>`}</div>`;
   }
 }
 
@@ -422,16 +395,15 @@ function viewDebts() {
     return `<div class="debt-card">
       <div class="top"><div><span class="badge ${isLate ? 'late' : 'debt'}">${isLate ? 'ДОЛГ · просрочен' : 'ДОЛГ'}</span>
         <div class="note" style="margin-top:8px">${o.note ? esc(o.note) : 'Без пометки'}</div>
-        <div class="small muted">${num(o.qty)} шт${prodName(o)} · ${fmtDate(o.date)} · ${age === 0 ? 'сегодня' : `${age} ${plural(age, 'день', 'дня', 'дней')} назад`}</div></div>
-        <div class="left">${money(o._left)}</div></div>
-      ${o._paid ? `<div><div class="progress"><i style="width:${Math.min(100, o._paid / o._total * 100)}%"></i></div><div class="caption" style="margin-top:6px">Вернули ${money(o._paid)} из ${money(o._total)}</div></div>` : ''}
+        <div class="small muted">${prodName(o) ? prodName(o).slice(3) + ' · ' : ''}${fmtDate(o.date)} · ${age === 0 ? 'сегодня' : `${age} ${plural(age, 'день', 'дня', 'дней')} назад`}</div></div>
+        <div class="left">${pcs(o._left)}</div></div>
       <div class="acts"><button class="btn primary small" data-act="repay" data-id="${o.id}">Вернул</button><button class="btn small on-tint" data-act="edit" data-id="${o.id}">Изменить</button></div>
     </div>`;
   }).join('');
   return `<section class="split">
-    <div class="card ${sum ? 'peach' : ''}"><div class="eyebrow">Не возвращено</div><div class="big">${money(sum)}</div>
+    <div class="card ${sum ? 'peach' : ''}"><div class="eyebrow">Не возвращено</div><div class="big">${pcs(sum)}</div>
       <div class="small">${open.length ? `${open.length} ${plural(open.length, 'долг', 'долга', 'долгов')}${late.length ? `, из них ${late.length} старше ${st.debtDays} дн.` : ''}` : 'Все долги возвращены'}</div></div>
-    <div class="card"><h3>Как записать долг</h3><p class="small" style="margin:8px 0 16px;color:var(--body)">Долг — это продажа с оплатой «В долг». Пока деньги не вернули, сделка подсвечена оранжевым. Можно вернуть частями.</p>
+    <div class="card"><h3>Как записать долг</h3><p class="small" style="margin:8px 0 16px;color:var(--body)">Долг — это продажа с оплатой «В долг». Пока долг не вернули, сделка подсвечена оранжевым. Вернули — нажми «Вернул».</p>
       <a class="btn outline" href="#sales" data-act="new-debt">Продать в долг</a></div>
   </section>
   ${open.length ? `<section class="debts">${cards}</section>` : ''}
@@ -439,23 +411,19 @@ function viewDebts() {
 }
 
 const REP_TYPES = [['day', 'День'], ['week', 'Неделя'], ['month', 'Месяц'], ['year', 'Год'], ['all', 'Всё время'], ['custom', 'Свои даты']];
-const METRICS = [['revenue', 'Выручка'], ['profit', 'Прибыль'], ['qty', 'Штуки']];
 function niceMax(v) { if (v <= 0) return 0; const p = 10 ** Math.floor(Math.log10(v)), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
-function barChart(bs, metric) {
-  const vals = bs.map(b => b.s[metric]), isQty = metric === 'qty';
-  const top = niceMax(Math.max(0, ...vals)), bot = -niceMax(Math.max(0, ...vals.map(v => -v)));
-  const span = top - bot;
-  if (!span) return '<div class="empty">За этот период продаж нет</div>';
-  const fmt = v => isQty ? `${num(v)} шт` : money(v);
-  const y = v => (v - bot) / span * 100;
-  const ticks = [...new Set([top, top / 2, 0, bot].filter(v => v >= bot))];
+function barChart(bs) {
+  const vals = bs.map(b => b.s.qty);
+  const top = niceMax(Math.max(0, ...vals));
+  if (!top) return '<div class="empty">За этот период продаж нет</div>';
+  const ticks = top % 2 ? [top, 0] : [top, top / 2, 0];
   const step = Math.ceil(bs.length / 7);
-  return `<div class="chart" role="img" aria-label="${METRICS.find(m => m[0] === metric)[1]} по периодам">
-    ${ticks.map(t => `<div class="tick ${t === 0 ? 'zero' : ''}" style="bottom:${y(t)}%"><span>${state.settings.hide && !isQty ? '' : num(t)}</span></div>`).join('')}
+  return `<div class="chart" role="img" aria-label="Продано штук по периодам">
+    ${ticks.map(t => `<div class="tick ${t === 0 ? 'zero' : ''}" style="bottom:${t / top * 100}%"><span>${num(t)}</span></div>`).join('')}
     <div class="cols">${bs.map((b, i) => {
-      const v = b.s[metric];
-      const bar = v > 0 ? `<i class="cbar pos" style="bottom:${y(0)}%;height:${v / span * 100}%"></i>` : v < 0 ? `<i class="cbar neg" style="top:${100 - y(0)}%;height:${-v / span * 100}%"></i>` : '';
-      return `<div class="col" tabindex="0" data-tip="${esc(b.label)}|${esc(fmt(v))}">${bar}${i % step === 0 ? `<em>${b.short}</em>` : ''}</div>`;
+      const v = b.s.qty;
+      const bar = v > 0 ? `<i class="cbar pos" style="bottom:0;height:${v / top * 100}%"></i>` : '';
+      return `<div class="col" tabindex="0" data-tip="${esc(b.label)}|${esc(pcs(v))}">${bar}${i % step === 0 ? `<em>${b.short}</em>` : ''}</div>`;
     }).join('')}</div>
   </div>`;
 }
@@ -481,7 +449,7 @@ function viewReport() {
   const pct = v => paySum ? Math.round(v / paySum * 100) + '%' : '—';
   const rows = bs.filter(b => b.s.qty || b.s.offQty || b.s.inQty);
   const reasons = Object.entries(s.reasons).sort((a, b) => b[1] - a[1]);
-  const avgCheck = s.deals ? s.revenue / s.deals : 0;
+  const change = s.inQty - s.qty - s.offQty;
   const ops = D.sorted.filter(o => o.date >= from && o.date <= to && inScope(o, ui.scope)).reverse();
   return `<section class="card">
     <div class="chips no-print" style="margin-bottom:16px">${REP_TYPES.map(([k, t]) => `<button class="chip ${r.type === k ? 'on' : ''}" data-act="rep-type" data-v="${k}">${t}</button>`).join('')}</div>
@@ -493,56 +461,49 @@ function viewReport() {
     </div>
   </section>
   <section class="kpis">
-    <div class="tile"><div class="eyebrow">Продано</div><div class="v">${num(s.qty)} шт</div>${delta(s.qty, prev && prev.qty, prevName)}</div>
-    <div class="tile"><div class="eyebrow">Выручка</div><div class="v">${money(s.revenue)}</div>${delta(s.revenue, prev && prev.revenue, prevName)}</div>
-    <div class="tile dark"><div class="eyebrow">Прибыль чистыми</div><div class="v">${signed(s.profit)}</div><div class="d" style="color:inherit;opacity:.75">${s.revenue ? `${Math.round(s.profit / s.revenue * 100)}% от выручки` : 'продаж нет'}</div></div>
-    <div class="tile"><div class="eyebrow">Закуплено</div><div class="v">${money(s.inSum)}</div><div class="d">${num(s.inQty)} шт пришло</div></div>
+    <div class="tile dark"><div class="eyebrow">Продано</div><div class="v">${pcs(s.qty)}</div><div class="d" style="color:inherit;opacity:.75">${num(s.deals)} ${plural(s.deals, 'сделка', 'сделки', 'сделок')}</div></div>
+    <div class="tile"><div class="eyebrow">Динамика</div><div class="v">${prev && prev.qty ? `${s.qty >= prev.qty ? '+' : '−'}${Math.abs(Math.round((s.qty - prev.qty) / prev.qty * 100))}%` : '—'}</div><div class="d">${prev && prev.qty ? `к ${prevName}` : 'сравнить не с чем'}</div></div>
+    <div class="tile"><div class="eyebrow">Пришло</div><div class="v">${pcs(s.inQty)}</div><div class="d">за период</div></div>
+    <div class="tile"><div class="eyebrow">Списано</div><div class="v">${pcs(s.offQty)}</div><div class="d">за период</div></div>
   </section>
-  ${bs.length ? `<section class="card"><div class="card-head"><h2>${bs[0].from === bs[0].to ? 'По дням' : 'По месяцам'}</h2>
-    <div class="seg no-print">${METRICS.map(([k, t]) => `<button data-act="rep-metric" data-v="${k}" class="${r.metric === k ? 'on' : ''}">${t}</button>`).join('')}</div></div>
-    ${barChart(bs, r.metric)}</section>` : ''}
+  ${bs.length ? `<section class="card"><div class="card-head"><h2>Продано ${bs[0].from === bs[0].to ? 'по дням' : 'по месяцам'}</h2></div>
+    ${barChart(bs)}</section>` : ''}
   <section class="split">
     <div class="card"><div class="card-head"><h2>Как платили</h2></div>
       ${paySum ? `<div class="stack">${[['card', s.card], ['cash', s.cash], ['debt', s.debt]].filter(x => x[1] > 0).map(([k, v]) => `<i class="c-${k}" style="flex:${v}"></i>`).join('')}</div>` : ''}
       <div class="legend">
-        <div><i class="c-card"></i><span>На карту</span><b>${money(s.card)}</b><span>${pct(s.card)}</span></div>
-        <div><i class="c-cash"></i><span>Наличными</span><b>${money(s.cash)}</b><span>${pct(s.cash)}</span></div>
-        <div><i class="c-debt"></i><span>Ещё в долгу</span><b>${money(s.debt)}</b><span>${pct(s.debt)}</span></div>
+        <div><i class="c-card"></i><span>На карту</span><b>${pcs(s.card)}</b><span>${pct(s.card)}</span></div>
+        <div><i class="c-cash"></i><span>Наличными</span><b>${pcs(s.cash)}</b><span>${pct(s.cash)}</span></div>
+        <div><i class="c-debt"></i><span>В долг</span><b>${pcs(s.debt)}</b><span>${pct(s.debt)}</span></div>
       </div>
     </div>
     <div class="card"><div class="card-head"><h2>Итог</h2></div>
       <div class="rows">
-        <div><span>Выручка (грязными)</span><b>${money(s.revenue)}</b></div>
-        <div><span>Закупка проданного</span><b>${signed(-s.cogs)}</b></div>
-        <div><span>Списано${s.offQty ? ` · ${num(s.offQty)} шт${reasons.length ? ' (' + reasons.map(([k, v]) => `${esc(k.toLowerCase())} ${v}`).join(', ') + ')' : ''}` : ''}</span><b>${signed(-s.offSum)}</b></div>
-        <div class="total"><span>Прибыль (чистыми)</span><b>${signed(s.profit)}</b></div>
-        <div><span>Сделок</span><b>${num(s.deals)}</b></div>
-        <div><span>Средний чек</span><b>${money(avgCheck)}</b></div>
+        <div><span>Пришло</span><b>+${pcs(s.inQty)}</b></div>
+        <div><span>Продано</span><b>−${pcs(s.qty)}</b></div>
+        <div><span>Списано${reasons.length ? ' (' + reasons.map(([k, v]) => `${esc(k.toLowerCase())} ${v}`).join(', ') + ')' : ''}</span><b>−${pcs(s.offQty)}</b></div>
+        <div class="total"><span>Изменение остатка</span><b>${change > 0 ? '+' : change < 0 ? '−' : ''}${pcs(Math.abs(change))}</b></div>
+        <div><span>Сейчас в наличии</span><b>${pcs(scopeStock(ui.scope).qty)}</b></div>
       </div>
     </div>
   </section>
   ${rows.length > 1 ? `<section class="card"><div class="card-head"><h2>Сводка</h2></div><div class="scroll-x"><table class="table">
-    <thead><tr><th>Период</th><th>Продано</th><th>Выручка</th><th>Прибыль</th><th>Приход</th><th>Списано</th></tr></thead>
-    <tbody>${rows.map(b => `<tr><td>${esc(b.label)}</td><td>${num(b.s.qty)}</td><td>${money(b.s.revenue)}</td><td class="${b.s.profit < 0 ? 'down' : ''}">${signed(b.s.profit)}</td><td>${b.s.inQty ? num(b.s.inQty) : ''}</td><td>${b.s.offQty ? num(b.s.offQty) : ''}</td></tr>`).join('')}</tbody>
-    <tfoot><tr><td>Всего</td><td>${num(s.qty)}</td><td>${money(s.revenue)}</td><td>${signed(s.profit)}</td><td>${num(s.inQty)}</td><td>${num(s.offQty)}</td></tr></tfoot>
+    <thead><tr><th>Период</th><th>Продано</th><th>Приход</th><th>Списано</th></tr></thead>
+    <tbody>${rows.map(b => `<tr><td>${esc(b.label)}</td><td>${num(b.s.qty)}</td><td>${b.s.inQty ? num(b.s.inQty) : ''}</td><td>${b.s.offQty ? num(b.s.offQty) : ''}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td>Всего</td><td>${num(s.qty)}</td><td>${num(s.inQty)}</td><td>${num(s.offQty)}</td></tr></tfoot>
   </table></div></section>` : ''}
   <section class="card"><div class="card-head"><h2>Операции за период</h2><div class="stack-btns no-print"><button class="btn small" data-act="csv">Скачать для Excel</button><button class="btn small" data-act="print">Печать</button></div></div>${opList(ops, true)}</section>`;
 }
 
 function viewSettings() {
   const st = state.settings;
-  return `<section class="card"><div class="card-head"><h2>Товары и цены</h2><button class="btn small" data-act="add-product">+ Товар</button></div>
+  return `<section class="card"><div class="card-head"><h2>Товары</h2><button class="btn small" data-act="add-product">+ Товар</button></div>
     ${state.products.map(p => `<div class="prod" data-pid="${p.id}">
       <label class="field"><span>Название</span><input type="text" data-prod="name" maxlength="30" value="${esc(p.name)}"></label>
-      <label class="field"><span>Цена за шт</span><input type="number" inputmode="decimal" min="0" step="any" data-prod="price" value="${p.price}"></label>
       <button class="icon-btn" data-act="del-product" data-id="${p.id}" aria-label="Удалить товар" title="Удалить" ${state.products.length < 2 ? 'disabled style="opacity:.3"' : ''}>${ic('trash')}</button>
     </div>`).join('')}
   </section>
   <section class="card"><div class="card-head"><h2>Правила</h2></div><div class="form">
-    <div class="two">
-      <label class="field"><span>Скидка по галочке, %</span><input type="number" inputmode="numeric" min="0" max="100" data-set="discount" value="${st.discount}"></label>
-      <label class="field"><span>Валюта</span><input type="text" maxlength="5" data-set="currency" value="${esc(st.currency)}"></label>
-    </div>
     <div class="two">
       <label class="field"><span>Предупреждать, когда осталось, шт</span><input type="number" inputmode="numeric" min="0" data-set="lowStock" value="${st.lowStock}"></label>
       <label class="field"><span>Долг просрочен через, дней</span><input type="number" inputmode="numeric" min="1" data-set="debtDays" value="${st.debtDays}"></label>
@@ -580,8 +541,6 @@ function render() {
   if (state.products.length < 2 || (ui.scope !== 'all' && !product(ui.scope))) ui.scope = state.products[0].id;
   const nDebts = openDebts('all').length;
   $('#tabs').innerHTML = VIEWS.map(([k, t]) => `<a href="#${k}" class="${ui.view === k ? 'on' : ''}"><span class="pill">${ic(k)}${k === 'debts' && nDebts ? `<span class="dot">${nDebts}</span>` : ''}</span>${t}</a>`).join('');
-  $('#hideBtn').innerHTML = ic(state.settings.hide ? 'eyeOff' : 'eye');
-  $('#hideBtn').classList.toggle('on', state.settings.hide);
   $('#gearBtn').innerHTML = ic('gear');
   $('#syncBtn').innerHTML = ic('cloud'); $('#syncBtn').hidden = !connected();
   $('#gearBtn').classList.toggle('on', ui.view === 'settings');
@@ -598,7 +557,7 @@ window.addEventListener('hashchange', () => { ui.view = location.hash.slice(1) |
    Сайт всегда работает с локальной копией, а с сервером обменивается в фоне:
    шлёт записи, изменённые после прошлого обмена, и получает полный список.
    У записи с одним id побеждает более поздняя метка времени u. */
-const SHARED = ['currency', 'discount', 'lowStock', 'debtDays'];   // настройки, общие для всех устройств
+const SHARED = ['lowStock', 'debtDays'];   // настройки, общие для всех устройств
 const sync = { status: 'idle', err: '', busy: false, again: false, timer: 0 };
 const connected = () => !!(state.sync.url && state.sync.token);
 const pick = (o, keys) => Object.fromEntries(keys.filter(k => o && o[k] !== undefined).map(k => [k, o[k]]));
@@ -707,39 +666,28 @@ dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
 
 function editDlg(id) {
   const op = state.ops.find(o => o.id === id); if (!op) return;
-  const cur = esc(state.settings.currency);
   const common = `<label class="field"><span>Дата</span><input name="date" type="date" value="${op.date}" max="${today()}" required></label>`;
+  const qty = '<label class="field"><span>Штук</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="' + op.qty + '" required></label>';
   let body, title;
   if (op.type === 'in') {
     title = 'Приход';
-    body = `<div class="two"><label class="field"><span>Штук</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${op.qty}" required></label>
-      <label class="field"><span>Закупка за шт</span><div class="suffix"><input name="cost" type="number" inputmode="decimal" min="0" step="any" value="${op.cost}" required><i>${cur}</i></div></label></div>${common}`;
+    body = qty + common;
   } else if (op.type === 'writeoff') {
     title = 'Списание';
-    body = `<label class="field"><span>Штук</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${op.qty}" required></label>
+    body = `${qty}
       <label class="field"><span>Причина</span><select name="reason">${REASONS.map(r => `<option ${op.reason === r ? 'selected' : ''}>${r}</option>`).join('')}</select></label>${common}`;
   } else {
     title = 'Продажа';
-    const pays = (op.payments || []).map(p => `<div><span>${fmtDate(p.date)} · ${PAY[p.pay].toLowerCase()}</span><b>${money(p.amount)}</b></div>`).join('');
-    body = `<div class="two"><label class="field"><span>Штук</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${op.qty}" required></label>
-      <label class="field"><span>Цена за шт</span><div class="suffix"><input name="price" type="number" inputmode="decimal" min="0" step="any" value="${op.price}" required><i>${cur}</i></div></label></div>
+    body = `${qty}
       <label class="field"><span>Оплата</span><select name="pay">${Object.entries(PAY).map(([k, t]) => `<option value="${k}" ${op.pay === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
       <label class="field"><span>Пометка</span><input name="note" type="text" maxlength="40" value="${esc(op.note || '')}"></label>${common}
-      ${pays ? `<div><div class="eyebrow">Возвраты долга</div><div class="rows">${pays}</div></div>` : ''}`;
+      ${op.pay === 'debt' ? `<label class="check"><input type="checkbox" name="returned" ${op._left ? '' : 'checked'}> Долг возвращён</label>` : ''}`;
   }
   openDlg(`<form class="form" data-form="edit" data-id="${op.id}"><h2>${title}</h2>${body}
     <div class="dlg-acts"><button type="button" class="btn danger" data-act="del-op" data-id="${op.id}">Удалить</button>
     <span class="stack-btns"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary">Сохранить</button></span></div></form>`);
 }
-function repayDlg(id) {
-  const op = state.ops.find(o => o.id === id); if (!op) return;
-  openDlg(`<form class="form" data-form="repay" data-id="${op.id}"><h2>Возврат долга</h2>
-    <p class="small" style="color:var(--body)">${op.note ? esc(op.note) + ' · ' : ''}осталось вернуть ${money(op._left)}</p>
-    <label class="field"><span>Сколько вернули</span><div class="suffix"><input name="amount" type="number" inputmode="decimal" min="0.01" step="any" max="${op._left}" value="${op._left}" required><i>${esc(state.settings.currency)}</i></div></label>
-    <div class="field"><span>Как вернули</span><div class="seg full">${['card', 'cash'].map((p, i) => `<label><input type="radio" name="pay" value="${p}" ${i ? '' : 'checked'}><span>${PAY[p]}</span></label>`).join('')}</div></div>
-    <label class="field"><span>Дата</span><input name="date" type="date" value="${today()}" min="${op.date}" max="${today()}" required></label>
-    <div class="dlg-acts"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary">Записать возврат</button></div></form>`);
-}
+const paidFull = op => [{ id: uid(), date: today(), qty: op.qty, pay: 'cash' }];
 function pinDlg() {
   openDlg(`<form class="form" data-form="pin"><h2>Код на вход</h2>
     <label class="field"><span>Новый код, от 4 цифр</span><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" autocomplete="new-password" required></label>
@@ -770,17 +718,16 @@ function download(name, text, type) {
 function exportCsv() {
   const r = ui.rep, [from, to] = range(r.type, r.anchor, r.custom);
   const T = { in: 'Приход', writeoff: 'Списание', sale: 'Продажа' };
-  const n = v => String(Math.round(v * 100) / 100).replace('.', ',');
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const rows = [['Дата', 'Операция', 'Товар', 'Штук', 'Цена за шт', 'Сумма', 'Оплата', 'Скидка %', 'Закупка', 'Прибыль', 'Остаток долга', 'Пометка']];
+  const rows = [['Дата', 'Операция', 'Товар', 'Штук', 'Оплата', 'Долг', 'Пометка']];
   for (const o of D.sorted) {
     if (o.date < from || o.date > to || !inScope(o, ui.scope)) continue;
     const name = product(o.productId)?.name || '';
-    if (o.type === 'in') rows.push([o.date, T.in, name, o.qty, n(o.cost), n(o._sum), '', '', n(o._sum), '', '', '']);
-    else if (o.type === 'writeoff') rows.push([o.date, T.writeoff, name, o.qty, '', '', '', '', n(o._cogs), n(-o._cogs), '', o.reason || '']);
-    else rows.push([o.date, T.sale, name, o.qty, n(o.price), n(o._total), PAY[o.pay], o.disc || '', n(o._cogs), n(o._profit), o.pay === 'debt' ? n(o._left) : '', o.note || '']);
+    if (o.type === 'in') rows.push([o.date, T.in, name, o.qty, '', '', '']);
+    else if (o.type === 'writeoff') rows.push([o.date, T.writeoff, name, o.qty, '', '', o.reason || '']);
+    else rows.push([o.date, T.sale, name, o.qty, PAY[o.pay], o.pay === 'debt' ? (o._left ? 'не возвращён' : 'возвращён') : '', o.note || '']);
   }
-  download(`ostatok-${from === '0000-01-01' ? 'vse' : from + '_' + to}.csv`, '﻿' + rows.map(r => r.map(q).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
+  download(`ostatok-${from === '0000-01-01' ? 'vse' : from + '_' + to}.csv`, '\ufeff' + rows.map(r => r.map(q).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
 }
 
 /* ── События ── */
@@ -788,9 +735,7 @@ document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const act = b.dataset.act, v = b.dataset.v, id = b.dataset.id;
   switch (act) {
-    case 'toggle-hide': state.settings.hide = !state.settings.hide; save(); render(); break;
-    case 'scope': ui.scope = v; resetSale(ui.sale); if (v !== 'all') { ui.sale.pid = v; ui.sale.base = product(v).price; } resetStockForms(); render(); break;
-    case 'mode': state.settings.mode = v; save(); render(); break;
+    case 'scope': ui.scope = v; resetSale(ui.sale); if (v !== 'all') ui.sale.pid = v; resetStockForms(); render(); break;
     case 'home-period': ui.homePeriod = v; render(); break;
     case 'go-in': ui.stockTab = 'in'; break;
     case 'go-off': ui.stockTab = 'off'; break;
@@ -804,17 +749,19 @@ document.addEventListener('click', e => {
       inp.dispatchEvent(new Event('input', { bubbles: true })); break;
     }
     case 'edit': editDlg(id); break;
-    case 'repay': repayDlg(id); break;
+    case 'repay': {
+      const op = state.ops.find(o => o.id === id); if (!op) break;
+      op.payments = paidFull(op); op.u = now(); save(); render(); toast('Долг возвращён'); break;
+    }
     case 'close': dlg.close(); break;
     case 'del-op':
       if (!b.classList.contains('sure')) { b.classList.add('sure'); b.textContent = 'Точно удалить?'; break; }
       state.gone.ops[id] = now(); state.ops = state.ops.filter(o => o.id !== id); save(); dlg.close(); render(); toast('Запись удалена'); break;
     case 'rep-type': ui.rep.type = v; ui.rep.anchor = today(); render(); break;
     case 'rep-shift': if (!b.disabled) { ui.rep.anchor = shift(ui.rep.type, ui.rep.anchor, +b.dataset.d); render(); } break;
-    case 'rep-metric': ui.rep.metric = v; render(); break;
     case 'csv': exportCsv(); break;
     case 'print': window.print(); break;
-    case 'add-product': state.products.push({ id: uid(), name: `Товар ${state.products.length + 1}`, price: 500, u: now() }); save(); render(); break;
+    case 'add-product': state.products.push({ id: uid(), name: `Товар ${state.products.length + 1}`, price: 0, u: now() }); save(); render(); break;
     case 'del-product': {
       if (state.products.length < 2) break;
       const n = state.ops.filter(o => o.productId === id).length;
@@ -841,15 +788,14 @@ document.addEventListener('input', e => {
   const t = e.target, form = t.closest('form[data-form]');
   if (form && form.dataset.form === 'sale') {
     const f = ui.sale;
-    if (t.name === 'pid') { f.pid = t.value; f.base = product(f.pid).price; form.elements.base.value = f.base; }
-    else if (t.name === 'disc') f.disc = t.checked;
+    if (t.name === 'pid') f.pid = t.value;
     else if (t.name === 'pay') { f.pay = t.value; $('#noteField').hidden = f.pay !== 'debt'; }
     else f[t.name] = t.value;
     dealOut();
   } else if (form && (form.dataset.form === 'in' || form.dataset.form === 'off')) {
     const f = form.dataset.form === 'in' ? ui.inForm : ui.offForm;
     f[t.name] = t.value;
-    if (t.name === 'pid') { if (form.dataset.form === 'in') f.cost = D.stock[f.pid].lastCost || ''; render(); return; }
+    if (t.name === 'pid') { render(); return; }
     stockOut();
   }
 });
@@ -857,11 +803,11 @@ document.addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.set) {
     const k = t.dataset.set;
-    state.settings[k] = k === 'currency' ? (t.value.trim() || 'грн') : Math.max(k === 'debtDays' ? 1 : 0, Math.min(k === 'discount' ? 100 : 1e6, Math.floor(+t.value) || 0));
+    state.settings[k] = Math.max(k === 'debtDays' ? 1 : 0, Math.min(1e6, Math.floor(+t.value) || 0));
     state.settingsAt = now(); save(); toast('Сохранено');
   } else if (t.dataset.prod) {
     const p = product(t.closest('[data-pid]').dataset.pid);
-    if (t.dataset.prod === 'name') p.name = t.value.trim() || 'Товар'; else p.price = Math.max(0, +t.value || 0);
+    p.name = t.value.trim() || 'Товар';
     p.u = now();
     save(); resetSale(); toast('Сохранено');
   } else if (t.dataset.custom) {
@@ -884,19 +830,18 @@ document.addEventListener('submit', async e => {
   const form = e.target.closest('form[data-form]'); if (!form) return;
   e.preventDefault();
   const fd = Object.fromEntries(new FormData(form)), kind = form.dataset.form;
-  const int = v => Math.floor(+v || 0), pos = v => Math.max(0, +v || 0);
+  const int = v => Math.floor(+v || 0);
   if (kind === 'sale') {
     const f = ui.sale, qty = int(f.qty), s = D.stock[f.pid];
     if (qty < 1) return toast('Укажи количество', true);
     if (qty > s.qty) return toast(`В наличии только ${num(Math.max(0, s.qty))} шт`, true);
-    const pct = f.disc ? state.settings.discount : 0, base = pos(f.base);
-    const op = { id: uid(), type: 'sale', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, base, disc: pct, price: Math.round(base * (100 - pct)) / 100, pay: f.pay, note: f.pay === 'debt' ? f.note.trim() : '', payments: [], u: now() };
+    const op = { id: uid(), type: 'sale', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, base: 0, disc: 0, price: 0, pay: f.pay, note: f.pay === 'debt' ? f.note.trim() : '', payments: [], u: now() };
     state.ops.push(op); save(); resetSale(f); render();
-    toast(`${op.pay === 'debt' ? 'Записано в долг' : 'Продано'}: ${num(qty)} шт · ${money(op._total)}`);
+    toast(`${op.pay === 'debt' ? 'Записано в долг' : 'Продано'}: ${pcs(qty)}`);
   } else if (kind === 'in') {
     const f = ui.inForm, qty = int(f.qty);
     if (qty < 1) return toast('Укажи количество', true);
-    state.ops.push({ id: uid(), type: 'in', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, cost: pos(f.cost), u: now() });
+    state.ops.push({ id: uid(), type: 'in', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, cost: 0, u: now() });
     save(); resetStockForms(); render(); toast(`Приход: +${num(qty)} шт`);
   } else if (kind === 'off') {
     const f = ui.offForm, qty = int(f.qty), s = D.stock[f.pid];
@@ -908,20 +853,13 @@ document.addEventListener('submit', async e => {
     const op = state.ops.find(o => o.id === form.dataset.id); if (!op) return;
     const qty = int(fd.qty); if (qty < 1) return toast('Укажи количество', true);
     op.qty = qty; op.date = fd.date || op.date; op.u = now();
-    if (op.type === 'in') op.cost = pos(fd.cost);
-    else if (op.type === 'writeoff') op.reason = fd.reason;
-    else {
-      op.price = pos(fd.price); op.note = fd.note.trim();
-      if (op.price !== Math.round(op.base * (100 - op.disc)) / 100) { op.base = op.price; op.disc = 0; }
+    if (op.type === 'writeoff') op.reason = fd.reason;
+    else if (op.type === 'sale') {
+      op.note = fd.note.trim();
       if (op.pay !== fd.pay) { op.pay = fd.pay; op.payments = []; }
+      else if (op.pay === 'debt') op.payments = fd.returned ? paidFull(op) : [];
     }
     save(); dlg.close(); render(); toast('Сохранено');
-  } else if (kind === 'repay') {
-    const op = state.ops.find(o => o.id === form.dataset.id); if (!op) return;
-    const amount = Math.min(op._left, pos(fd.amount)); if (amount <= 0) return toast('Укажи сумму', true);
-    (op.payments = op.payments || []).push({ id: uid(), date: fd.date || today(), amount, pay: fd.pay }); op.u = now();
-    save(); dlg.close(); render();
-    toast(op._left > 0 ? `Вернули ${money(amount)}, осталось ${money(op._left)}` : 'Долг возвращён полностью');
   } else if (kind === 'connect') {
     const url = fd.url.trim(), token = fd.token;
     if (!/^https:\/\/\S+$/.test(url)) return toast('Адрес должен начинаться с https://', true);
