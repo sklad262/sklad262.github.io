@@ -21,11 +21,11 @@ const parse = s => { const [y, m, d] = s.split('-').map(Number); return new Date
 const addDays = (s, n) => { const d = parse(s); d.setDate(d.getDate() + n); return iso(d); };
 const daysBetween = (a, b) => Math.round((parse(b) - parse(a)) / 864e5);
 
-const MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
-const MON = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
-const MON_GEN = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
-const PAY = { card: 'Карта', cash: 'Наличные', debt: 'В долг' };
-const REASONS = ['Брак', 'Себе', 'Подарок', 'Пробник', 'Другое'];
+const MONTHS = ['січень', 'лютий', 'березень', 'квітень', 'травень', 'червень', 'липень', 'серпень', 'вересень', 'жовтень', 'листопад', 'грудень'];
+const MON = ['січ', 'лют', 'бер', 'кві', 'тра', 'чер', 'лип', 'сер', 'вер', 'жов', 'лис', 'гру'];
+const MON_GEN = ['січня', 'лютого', 'березня', 'квітня', 'тра', 'червня', 'липня', 'серпня', 'вересня', 'жовтня', 'листопада', 'грудня'];
+const PAY = { card: 'Картка', cash: 'Готівка', debt: 'У борг' };
+const REASONS = ['Брак', 'Собі', 'Подарунок', 'Пробник', 'Інше'];
 const cap = s => s[0].toUpperCase() + s.slice(1);
 
 const ICON = {
@@ -33,6 +33,7 @@ const ICON = {
   stock: '<path d="M12 3v10m0 0l-4-4m4 4l4-4"/><path d="M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/>',
   sales: '<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.2"/>',
   debts: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  orders: '<path d="M8 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2"/><path d="M9 3h6v4H9z"/><path d="M9 12h6m-6 4h4"/>',
   report: '<path d="M5 20V10m7 10V4m7 16v-7"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10l2 2M19 5l-2 2M7 17l-2 2"/>',
   eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
@@ -77,7 +78,7 @@ function load() {
 let state = load();
 function saveLocal() {
   try { localStorage.setItem(KEY, JSON.stringify(state, (k, v) => k[0] === '_' ? undefined : v)); }
-  catch (e) { toast('Не удалось сохранить: память браузера заполнена', true); }
+  catch (e) { toast('Не вдалося зберегти: пам’ять браузера заповнена', true); }
   D = derive();
 }
 function save() {
@@ -90,11 +91,12 @@ function save() {
 const payQty = (op, p) => p.qty != null ? p.qty : op.price > 0 ? Math.round((p.amount || 0) / op.price) : 0;
 function derive() {
   const stock = {};
-  for (const p of state.products) stock[p.id] = { qty: 0 };
+  for (const p of state.products) stock[p.id] = { qty: 0, held: 0 };
   const sorted = [...state.ops].sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.ts - b.ts);
   for (const op of sorted) {
-    const s = stock[op.productId] || (stock[op.productId] = { qty: 0 });
+    const s = stock[op.productId] || (stock[op.productId] = { qty: 0, held: 0 });
     if (op.type === 'in') { s.qty += op.qty; continue; }
+    if (op.type === 'order') { s.held += op.qty; continue; }   // заказ: товар ещё на руках, остаток не меняется
     s.qty -= op.qty;
     if (op.type === 'sale') {
       op._paid = Math.min(op.qty, (op.payments || []).reduce((a, p) => a + payQty(op, p), 0));
@@ -109,30 +111,34 @@ const product = id => state.products.find(p => p.id === id);
 const inScope = (op, pid) => !pid || pid === 'all' || op.productId === pid;
 
 function stats(from, to, pid) {
-  const r = { qty: 0, card: 0, cash: 0, debt: 0, deals: 0, inQty: 0, offQty: 0, reasons: {} };
+  const r = { qty: 0, card: 0, cash: 0, debt: 0, debtOpen: 0, deals: 0, inQty: 0, offQty: 0, reasons: {} };
   for (const op of state.ops) {
     if (op.date < from || op.date > to || !inScope(op, pid)) continue;
+    if (op.type === 'order') continue;
     if (op.type === 'in') r.inQty += op.qty;
     else if (op.type === 'writeoff') {
       r.offQty += op.qty;
-      const k = op.reason || 'Другое';
+      const k = op.reason || 'Інше';
       r.reasons[k] = (r.reasons[k] || 0) + op.qty;
     } else {
       r.deals++; r.qty += op.qty;
       r[op.pay] += op.qty;
+      if (op.pay === 'debt') r.debtOpen += op._left || 0;
     }
   }
   return r;
 }
 function scopeStock(pid) {
   const ps = pid === 'all' ? state.products : [product(pid)].filter(Boolean);
-  return { qty: ps.reduce((a, p) => a + D.stock[p.id].qty, 0) };
+  return { qty: ps.reduce((a, p) => a + D.stock[p.id].qty, 0), held: ps.reduce((a, p) => a + D.stock[p.id].held, 0) };
 }
 const ALL = ['0000-01-01', '9999-12-31'];
+const free = pid => D.stock[pid].qty - D.stock[pid].held;   // сколько можно продать, не трогая заказы
+const openOrders = pid => D.sorted.filter(o => o.type === 'order' && inScope(o, pid));
 const openDebts = pid => D.sorted.filter(o => o.type === 'sale' && o.pay === 'debt' && o._left > 0 && inScope(o, pid));
 
 /* ── Формат ── */
-const nf = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 });
+const nf = new Intl.NumberFormat('uk-UA', { maximumFractionDigits: 0 });
 const num = n => nf.format(Math.round(n));
 const pcs = n => `${num(n)} шт`;
 function fmtDate(s, long) {
@@ -141,7 +147,7 @@ function fmtDate(s, long) {
 }
 function dayTitle(s) {
   const t = today();
-  return s === t ? 'Сегодня' : s === addDays(t, -1) ? 'Вчера' : fmtDate(s, true);
+  return s === t ? 'Сьогодні' : s === addDays(t, -1) ? 'Вчора' : fmtDate(s, true);
 }
 function plural(n, a, b, c) { n = Math.abs(n) % 100; const k = n % 10; return n > 10 && n < 20 ? c : k === 1 ? a : k >= 2 && k <= 4 ? b : c; }
 
@@ -169,7 +175,7 @@ function periodLabel(type, anchor, custom) {
   if (type === 'month') return `${cap(MONTHS[d.getMonth()])} ${d.getFullYear()}`;
   if (type === 'year') return String(d.getFullYear());
   if (type === 'custom') { const [a, b] = range('custom', anchor, custom); return `${fmtDate(a)} – ${fmtDate(b)}`; }
-  return 'Всё время';
+  return 'Весь час';
 }
 /* На какие столбики делить график: по дням или по месяцам. */
 function buckets(type, from, to) {
@@ -196,7 +202,7 @@ function buckets(type, from, to) {
 }
 
 /* ── Состояние интерфейса ── */
-const VIEWS = [['home', 'Главная'], ['stock', 'Приход'], ['sales', 'Продажи'], ['debts', 'Долги'], ['report', 'Выписка']];
+const VIEWS = [['home', 'Головна'], ['stock', 'Прихід'], ['sales', 'Продажі'], ['orders', 'Замовлення'], ['debts', 'Борги'], ['report', 'Виписка']];
 const ui = {
   view: 'home', scope: state.products.length > 1 ? 'all' : state.products[0].id,
   homePeriod: 'month', stockTab: 'in', salesFilter: 'all',
@@ -220,28 +226,31 @@ function toast(text, err) {
   const t = $('#toast'); t.textContent = text; t.className = 'show' + (err ? ' err' : '');
   clearTimeout(toast.t); toast.t = setTimeout(() => t.className = '', err ? 3500 : 2400);
 }
-const productSelect = (name, val) => state.products.length < 2 ? '' :
+const productSelect = (name, val, always) => state.products.length < 2 && !always ? '' :
   `<label class="field"><span>Товар</span><select name="${name}">${state.products.map(p => `<option value="${p.id}" ${p.id === val ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>`;
-const prodName = op => state.products.length > 1 ? ` · ${esc(product(op.productId)?.name || 'удалён')}` : '';
+const prodName = op => state.products.length > 1 ? ` · ${esc(product(op.productId)?.name || 'видалено')}` : '';
 
 function opRow(op) {
   const st = state.settings;
   if (op.type === 'in') return `<button class="op" data-act="edit" data-id="${op.id}"><span class="mark">+</span>
-    <span><span class="t">Приход${prodName(op)}</span><br><span class="s">${fmtDate(op.date)}</span></span>
+    <span><span class="t">Прихід${prodName(op)}</span><br><span class="s">${fmtDate(op.date)}</span></span>
     <span class="r"><b>+${pcs(op.qty)}</b></span></button>`;
   if (op.type === 'writeoff') return `<button class="op" data-act="edit" data-id="${op.id}"><span class="mark">×</span>
-    <span><span class="t">Списание${prodName(op)}</span><br><span class="s">${fmtDate(op.date)} · ${esc(op.reason || 'без причины')}</span></span>
+    <span><span class="t">Списання${prodName(op)}</span><br><span class="s">${fmtDate(op.date)} · ${esc(op.reason || 'без причини')}</span></span>
     <span class="r"><b>−${pcs(op.qty)}</b></span></button>`;
+  if (op.type === 'order') return `<button class="op" data-act="edit" data-id="${op.id}"><span class="mark">…</span>
+    <span><span class="t">Замовлення${prodName(op)} <span class="badge order">ЗАМОВЛЕННЯ</span></span><br><span class="s">${[fmtDate(op.date), op.note ? esc(op.note) : 'ще не продано'].join(' · ')}</span></span>
+    <span class="r"><b>${pcs(op.qty)}</b></span></button>`;
   const debt = op.pay === 'debt', open = debt && op._left > 0;
   const late = open && daysBetween(op.date, today()) > st.debtDays;
-  const tag = open ? ` <span class="badge ${late ? 'late' : 'debt'}">ДОЛГ</span>` : debt ? ' <span class="badge ok">долг возвращён</span>' : '';
-  const sub = [fmtDate(op.date), debt ? (op.note ? esc(op.note) : 'в долг') : PAY[op.pay].toLowerCase()].filter(Boolean).join(' · ');
+  const tag = open ? ` <span class="badge ${late ? 'late' : 'debt'}">БОРГ</span>` : debt ? ' <span class="badge ok">борг повернули</span>' : '';
+  const sub = [fmtDate(op.date), debt ? (op.note ? esc(op.note) : 'у борг') : PAY[op.pay].toLowerCase()].filter(Boolean).join(' · ');
   return `<button class="op ${open ? 'debt' : ''}" data-act="edit" data-id="${op.id}"><span class="mark">−</span>
-    <span><span class="t">Продажа${prodName(op)}${tag}</span><br><span class="s">${sub}</span></span>
+    <span><span class="t">Продаж${prodName(op)}${tag}</span><br><span class="s">${sub}</span></span>
     <span class="r"><b>${pcs(op.qty)}</b></span></button>`;
 }
 function opList(ops, withDays) {
-  if (!ops.length) return '<div class="empty">Пока пусто</div>';
+  if (!ops.length) return '<div class="empty">Поки порожньо</div>';
   if (!withDays) return `<div class="ops">${ops.map(opRow).join('')}</div>`;
   let html = '', day = null;
   const groups = {};
@@ -260,33 +269,35 @@ function opList(ops, withDays) {
 function saleForm() {
   const f = ui.sale;
   return `<form class="form" data-form="sale" autocomplete="off">
-    ${productSelect('pid', f.pid)}
-    <label class="field"><span>Сколько штук</span>
-      <div class="stepper"><button type="button" data-act="step" data-d="-1" aria-label="Меньше">−</button>
+    ${productSelect('pid', f.pid, true)}
+    <label class="field"><span>Скільки штук</span>
+      <div class="stepper"><button type="button" data-act="step" data-d="-1" aria-label="Менше">−</button>
       <input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${f.qty}" required>
-      <button type="button" data-act="step" data-d="1" aria-label="Больше">+</button></div></label>
+      <button type="button" data-act="step" data-d="1" aria-label="Більше">+</button></div></label>
     <div class="field"><span>Оплата</span><div class="seg full">
       ${['card', 'cash', 'debt'].map(p => `<label class="${p}"><input type="radio" name="pay" value="${p}" ${f.pay === p ? 'checked' : ''}><span>${PAY[p]}</span></label>`).join('')}
     </div></div>
-    <label class="field" id="noteField" ${f.pay === 'debt' ? '' : 'hidden'}><span>Пометка к долгу</span><input name="note" type="text" maxlength="40" placeholder="Коротко, чтобы вспомнить" value="${esc(f.note)}"></label>
+    <label class="field"><span>Примітка</span><input name="note" type="text" maxlength="40" placeholder="Необов’язково" value="${esc(f.note)}"></label>
     <label class="field"><span>Дата</span><input name="date" type="date" value="${f.date}" max="${today()}" required></label>
     <div id="dealOut"></div>
-    <button class="btn primary wide">Продать</button>
+    <button class="btn primary wide">Продати</button>
+    <button type="button" class="btn outline wide" data-act="make-order">Відкласти як замовлення</button>
+    <p class="caption" style="margin:0;text-align:center">Замовлення — товар ще на руках і грошей поки немає. Залишок не змінюється, поки замовлення не закрите.</p>
   </form>`;
 }
 function dealOut() {
   const f = ui.sale, el = $('#dealOut'); if (!el) return;
   const qty = Math.max(0, Math.floor(+f.qty || 0)), s = D.stock[f.pid];
-  const over = qty > s.qty;
+  const can = s.qty - s.held, over = qty > can;
   el.innerHTML = `<div class="deal-out ${f.pay === 'debt' ? 'debt' : ''}">
-    <div class="line"><span class="eyebrow">${f.pay === 'debt' ? 'В долг' : 'Продаём'}</span><span class="sum">${pcs(qty)}</span></div>
-    ${over ? `<div class="small down">В наличии только ${pcs(Math.max(0, s.qty))}</div>`
-      : `<div class="line"><span class="small">Останется в наличии</span><span class="small">${pcs(s.qty - qty)}</span></div>`}
+    <div class="line"><span class="eyebrow">${f.pay === 'debt' ? 'У борг' : 'Продаємо'}</span><span class="sum">${pcs(qty)}</span></div>
+    ${over ? `<div class="small down">${s.held ? 'Вільно' : 'В наявності'} лише ${pcs(Math.max(0, can))}</div>`
+      : `<div class="line"><span class="small">Залишиться в наявності</span><span class="small">${pcs(s.qty - qty)}</span></div>`}
   </div>`;
 }
 
 /* ── Экраны ── */
-const HOME_PERIODS = [['day', 'Сегодня'], ['week', 'Неделя'], ['month', 'Месяц'], ['all', 'Всё время']];
+const HOME_PERIODS = [['day', 'Сьогодні'], ['week', 'Тиждень'], ['month', 'Місяць'], ['all', 'Весь час']];
 function viewHome() {
   const st = state.settings, sc = scopeStock(ui.scope), p = ui.scope === 'all' ? null : product(ui.scope);
   const low = sc.qty <= st.lowStock;
@@ -298,15 +309,16 @@ function viewHome() {
   const many = ui.scope === 'all' && state.products.length > 1;
   return `<section class="hero">
     <div class="hero-main">
-      <div class="eyebrow">В наличии${p && state.products.length > 1 ? ' · ' + esc(p.name) : ''}${low && state.ops.length ? ' <span class="badge warn">заканчивается</span>' : ''}</div>
+      <div class="eyebrow">В наявності${p && state.products.length > 1 ? ' · ' + esc(p.name) : ''}${low && state.ops.length ? ' <span class="badge warn">закінчується</span>' : ''}</div>
       <div class="mega ${low && state.ops.length ? 'low' : ''}">${num(sc.qty)}<span class="unit">шт</span></div>
       ${state.ops.length
-        ? `<p class="lead">За всё время пришло <b>${pcs(all.inQty)}</b>, продано <b>${pcs(all.qty)}</b>, списано <b>${pcs(all.offQty)}</b>.</p>`
-        : '<p class="lead">Начни с прихода: укажи, сколько штук пришло. После этого можно продавать.</p>'}
-      <div class="hero-actions"><a class="btn" href="#stock" data-act="go-in">+ Приход</a><a class="btn outline" href="#stock" data-act="go-off">Списать</a></div>
+        ? `<p class="lead">За весь час прийшло <b>${pcs(all.inQty)}</b>, продано <b>${pcs(all.qty)}</b>, списано <b>${pcs(all.offQty)}</b>.</p>`
+        : '<p class="lead">Почни з приходу: вкажи, скільки штук прийшло. Після цього можна продавати.</p>'}
+      ${sc.held ? `<p class="lead"><a href="#orders">У замовленнях <b>${pcs(sc.held)}</b></a>, вільно <b>${pcs(sc.qty - sc.held)}</b>.</p>` : ''}
+      <div class="hero-actions"><a class="btn" href="#stock" data-act="go-in">+ Прихід</a><a class="btn outline" href="#stock" data-act="go-off">Списати</a></div>
       ${many ? `<div class="rows" style="margin-top:20px">${state.products.map(x => `<div><span>${esc(x.name)}</span><b>${pcs(D.stock[x.id].qty)}</b></div>`).join('')}</div>` : ''}
     </div>
-    <div class="card outlined"><div class="card-head"><h2>Продажа</h2></div>${saleForm()}</div>
+    <div class="card outlined"><div class="card-head"><h2>Продаж</h2></div>${saleForm()}</div>
   </section>
   <section class="split">
     <div class="card dark result">
@@ -314,16 +326,38 @@ function viewHome() {
         <div class="seg">${HOME_PERIODS.map(([k, t]) => `<button data-act="home-period" data-v="${k}" class="${ui.homePeriod === k ? 'on' : ''}">${t}</button>`).join('')}</div>
       </div>
       <div class="big">${pcs(s.qty)}</div>
-      <div class="sub">Продано, ${pl}: ${num(s.deals)} ${plural(s.deals, 'сделка', 'сделки', 'сделок')}</div>
+      <div class="sub">Продано, ${pl}: ${num(s.deals)} ${plural(s.deals, 'угода', 'угоди', 'угод')}</div>
     </div>
     <div class="tiles">
-      <div class="tile"><div class="eyebrow">На карту</div><div class="v">${pcs(s.card)}</div><div class="d">${pl}</div></div>
-      <div class="tile"><div class="eyebrow">Наличными</div><div class="v">${pcs(s.cash)}</div><div class="d">${pl}</div></div>
-      <a class="tile ${debtQty ? 'peach' : ''}" href="#debts" style="text-decoration:none"><div class="eyebrow">В долгах</div><div class="v">${pcs(debtQty)}</div><div class="d">${debts.length ? `${debts.length} ${plural(debts.length, 'долг', 'долга', 'долгов')} не возвращено` : 'долгов нет'}</div></a>
+      <div class="tile"><div class="eyebrow">На картку</div><div class="v">${pcs(s.card)}</div><div class="d">${pl}</div></div>
+      <div class="tile"><div class="eyebrow">Готівкою</div><div class="v">${pcs(s.cash)}</div><div class="d">${pl}</div></div>
+      <a class="tile ${debtQty ? 'peach' : ''}" href="#debts" style="text-decoration:none"><div class="eyebrow">У боргах</div><div class="v">${pcs(debtQty)}</div><div class="d">${debts.length ? `${debts.length} ${plural(debts.length, 'борг', 'борги', 'боргів')} не повернуто` : 'боргів немає'}</div></a>
       <div class="tile"><div class="eyebrow">Списано</div><div class="v">${pcs(s.offQty)}</div><div class="d">${pl}</div></div>
     </div>
   </section>
-  <section class="card"><div class="card-head"><h2>Последние операции</h2><a class="btn small" href="#report">Выписка</a></div>${opList(recent)}</section>`;
+  <section class="card"><div class="card-head"><h2>Останні операції</h2><a class="btn small" href="#report">Виписка</a></div>${opList(recent)}</section>`;
+}
+
+/* Незакрытые заказы: закрываются одной кнопкой — способом оплаты. */
+function viewOrders() {
+  const list = openOrders(ui.scope).slice().reverse(), sum = list.reduce((a, o) => a + o.qty, 0);
+  const cards = list.map(o => {
+    const age = daysBetween(o.date, today());
+    return `<div class="debt-card order">
+      <div class="top"><div><span class="badge order">ЗАМОВЛЕННЯ</span>
+        <div class="note" style="margin-top:8px">${esc(product(o.productId)?.name || 'Товар видалено')}</div>
+        <div class="small muted">${o.note ? esc(o.note) + ' · ' : ''}${fmtDate(o.date)} · ${age === 0 ? 'сьогодні' : `${age} ${plural(age, 'день', 'дні', 'днів')} тому`}</div></div>
+        <div class="left">${pcs(o.qty)}</div></div>
+      <div class="small muted">Продано — як заплатили?</div>
+      <div class="acts">${Object.entries(PAY).map(([k, t]) => `<button class="btn ${k === 'card' ? 'primary' : 'on-tint'} small" data-act="close-order" data-v="${k}" data-id="${o.id}">${t}</button>`).join('')}<button class="btn small on-tint" data-act="edit" data-id="${o.id}">Змінити</button></div>
+    </div>`;
+  }).join('');
+  return `<section>
+    <div class="card"><div class="eyebrow">Не закрито</div><div class="big">${pcs(sum)}</div>
+      <div class="small">${list.length ? `${list.length} ${plural(list.length, 'замовлення', 'замовлення', 'замовлень')}, вільно ${pcs(scopeStock(ui.scope).qty - scopeStock(ui.scope).held)}` : 'Незакритих замовлень немає'}</div>
+      <a class="btn outline" href="#sales" style="margin-top:16px">Нове замовлення</a></div>
+  </section>
+  ${list.length ? `<section class="debts">${cards}</section>` : ''}`;
 }
 
 function viewStock() {
@@ -333,53 +367,53 @@ function viewStock() {
   const form = tab === 'in'
     ? `<form class="form" data-form="in" autocomplete="off">
         ${productSelect('pid', fi.pid)}
-        <label class="field"><span>Штук пришло</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${fi.qty}" placeholder="100" required></label>
+        <label class="field"><span>Штук прийшло</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${fi.qty}" placeholder="100" required></label>
         <label class="field"><span>Дата</span><input name="date" type="date" value="${fi.date}" max="${today()}" required></label>
         <div id="inOut"></div>
-        <button class="btn primary wide">Добавить приход</button>
+        <button class="btn primary wide">Додати прихід</button>
       </form>`
     : `<form class="form" data-form="off" autocomplete="off">
         ${productSelect('pid', fo.pid)}
-        <label class="field"><span>Сколько штук не пойдёт на продажу</span>
-          <div class="stepper"><button type="button" data-act="step" data-d="-1" aria-label="Меньше">−</button>
+        <label class="field"><span>Скільки штук не піде на продаж</span>
+          <div class="stepper"><button type="button" data-act="step" data-d="-1" aria-label="Менше">−</button>
           <input name="qty" type="number" inputmode="numeric" min="1" step="1" value="${fo.qty}" required>
-          <button type="button" data-act="step" data-d="1" aria-label="Больше">+</button></div></label>
+          <button type="button" data-act="step" data-d="1" aria-label="Більше">+</button></div></label>
         <div class="field"><span>Причина</span><div class="chips">${REASONS.map(r => `<button type="button" class="chip ${fo.reason === r ? 'on' : ''}" data-act="reason" data-v="${r}">${r}</button>`).join('')}</div></div>
         <label class="field"><span>Дата</span><input name="date" type="date" value="${fo.date}" max="${today()}" required></label>
         <div id="inOut"></div>
-        <button class="btn primary wide">Списать</button>
+        <button class="btn primary wide">Списати</button>
       </form>`;
   return `<section class="split wide-left">
     <div class="card outlined">
-      <div class="card-head"><div class="seg">${[['in', 'Приход'], ['off', 'Списание']].map(([k, t]) => `<button data-act="stock-tab" data-v="${k}" class="${tab === k ? 'on' : ''}">${t}</button>`).join('')}</div></div>
+      <div class="card-head"><div class="seg">${[['in', 'Прихід'], ['off', 'Списання']].map(([k, t]) => `<button data-act="stock-tab" data-v="${k}" class="${tab === k ? 'on' : ''}">${t}</button>`).join('')}</div></div>
       ${form}
     </div>
     <div class="tiles">
-      <div class="tile dark"><div class="eyebrow">В наличии</div><div class="v">${pcs(s.qty)}</div><div class="d" style="color:inherit;opacity:.75">${esc(product(pid).name)}</div></div>
-      <div class="tile"><div class="eyebrow">Пришло всего</div><div class="v">${pcs(all.inQty)}</div><div class="d">списано ${pcs(all.offQty)}</div></div>
+      <div class="tile dark"><div class="eyebrow">В наявності</div><div class="v">${pcs(s.qty)}</div><div class="d" style="color:inherit;opacity:.75">${esc(product(pid).name)}</div></div>
+      <div class="tile"><div class="eyebrow">Прийшло всього</div><div class="v">${pcs(all.inQty)}</div><div class="d">списано ${pcs(all.offQty)}</div></div>
     </div>
   </section>
-  <section class="card"><div class="card-head"><h2>Приходы и списания</h2></div>${opList(list, true)}</section>`;
+  <section class="card"><div class="card-head"><h2>Приходи та списання</h2></div>${opList(list, true)}</section>`;
 }
 function stockOut() {
   const el = $('#inOut'); if (!el) return;
   if (ui.stockTab === 'in') {
     const q = Math.max(0, Math.floor(+ui.inForm.qty || 0)), s = D.stock[ui.inForm.pid];
-    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Станет в наличии</span><span class="sum">${pcs(s.qty + q)}</span></div></div>`;
+    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Стане в наявності</span><span class="sum">${pcs(s.qty + q)}</span></div></div>`;
   } else {
     const q = Math.max(0, Math.floor(+ui.offForm.qty || 0)), s = D.stock[ui.offForm.pid];
-    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Списываем</span><span class="sum">${pcs(q)}</span></div>
-      ${q > s.qty ? `<div class="small down">В наличии только ${pcs(Math.max(0, s.qty))}</div>` : `<div class="small">Останется ${pcs(s.qty - q)}</div>`}</div>`;
+    el.innerHTML = `<div class="deal-out"><div class="line"><span class="eyebrow">Списуємо</span><span class="sum">${pcs(q)}</span></div>
+      ${q > s.qty - s.held ? `<div class="small down">${s.held ? 'Вільно' : 'В наявності'} лише ${pcs(Math.max(0, s.qty - s.held))}</div>` : `<div class="small">Залишиться ${pcs(s.qty - q)}</div>`}</div>`;
   }
 }
 
 function viewSales() {
   const f = ui.salesFilter;
-  const list = D.sorted.filter(o => o.type === 'sale' && inScope(o, ui.scope) && (f === 'all' || o.pay === f)).reverse();
+  const list = D.sorted.filter(o => inScope(o, ui.scope) && (o.type === 'order' ? f === 'all' || f === 'order' : o.type === 'sale' && (f === 'all' || o.pay === f))).reverse();
   return `<section class="split wide-left">
-    <div class="card outlined"><div class="card-head"><h2>Новая продажа</h2></div>${saleForm()}</div>
-    <div class="card"><div class="card-head"><h2>Продажи</h2></div>
-      <div class="chips" style="margin-bottom:8px">${[['all', 'Все'], ['card', 'Карта'], ['cash', 'Наличные'], ['debt', 'В долг']].map(([k, t]) => `<button class="chip ${f === k ? 'on' : ''}" data-act="sales-filter" data-v="${k}">${t}</button>`).join('')}</div>
+    <div class="card outlined"><div class="card-head"><h2>Новий продаж</h2></div>${saleForm()}</div>
+    <div class="card"><div class="card-head"><h2>Продажі</h2></div>
+      <div class="chips" style="margin-bottom:8px">${[['all', 'Усі'], ['card', 'Картка'], ['cash', 'Готівка'], ['debt', 'У борг'], ['order', 'Замовлення']].map(([k, t]) => `<button class="chip ${f === k ? 'on' : ''}" data-act="sales-filter" data-v="${k}">${t}</button>`).join('')}</div>
       ${opList(list, true)}
     </div>
   </section>`;
@@ -393,32 +427,31 @@ function viewDebts() {
   const cards = open.map(o => {
     const age = daysBetween(o.date, today()), isLate = age > st.debtDays;
     return `<div class="debt-card">
-      <div class="top"><div><span class="badge ${isLate ? 'late' : 'debt'}">${isLate ? 'ДОЛГ · просрочен' : 'ДОЛГ'}</span>
-        <div class="note" style="margin-top:8px">${o.note ? esc(o.note) : 'Без пометки'}</div>
-        <div class="small muted">${prodName(o) ? prodName(o).slice(3) + ' · ' : ''}${fmtDate(o.date)} · ${age === 0 ? 'сегодня' : `${age} ${plural(age, 'день', 'дня', 'дней')} назад`}</div></div>
+      <div class="top"><div><span class="badge ${isLate ? 'late' : 'debt'}">${isLate ? 'БОРГ · прострочено' : 'БОРГ'}</span>
+        <div class="note" style="margin-top:8px">${o.note ? esc(o.note) : 'Без примітки'}</div>
+        <div class="small muted">${prodName(o) ? prodName(o).slice(3) + ' · ' : ''}${fmtDate(o.date)} · ${age === 0 ? 'сьогодні' : `${age} ${plural(age, 'день', 'дні', 'днів')} тому`}</div></div>
         <div class="left">${pcs(o._left)}</div></div>
-      <div class="acts"><button class="btn primary small" data-act="repay" data-id="${o.id}">Вернул</button><button class="btn small on-tint" data-act="edit" data-id="${o.id}">Изменить</button></div>
+      <div class="acts"><button class="btn primary small" data-act="repay" data-id="${o.id}">Повернув</button><button class="btn small on-tint" data-act="edit" data-id="${o.id}">Змінити</button></div>
     </div>`;
   }).join('');
-  return `<section class="split">
-    <div class="card ${sum ? 'peach' : ''}"><div class="eyebrow">Не возвращено</div><div class="big">${pcs(sum)}</div>
-      <div class="small">${open.length ? `${open.length} ${plural(open.length, 'долг', 'долга', 'долгов')}${late.length ? `, из них ${late.length} старше ${st.debtDays} дн.` : ''}` : 'Все долги возвращены'}</div></div>
-    <div class="card"><h3>Как записать долг</h3><p class="small" style="margin:8px 0 16px;color:var(--body)">Долг — это продажа с оплатой «В долг». Пока долг не вернули, сделка подсвечена оранжевым. Вернули — нажми «Вернул».</p>
-      <a class="btn outline" href="#sales" data-act="new-debt">Продать в долг</a></div>
+  return `<section>
+    <div class="card ${sum ? 'dark' : ''}"><div class="eyebrow">Не повернуто</div><div class="big">${pcs(sum)}</div>
+      <div class="small">${open.length ? `${open.length} ${plural(open.length, 'борг', 'борги', 'боргів')}${late.length ? `, з них ${late.length} старші за ${st.debtDays} дн.` : ''}` : 'Усі борги повернуто'}</div>
+      <a class="btn outline" href="#sales" data-act="new-debt" style="margin-top:16px">Продати у борг</a></div>
   </section>
   ${open.length ? `<section class="debts">${cards}</section>` : ''}
-  <section class="card"><div class="card-head"><h2>Возвращённые</h2></div>${opList(closed)}</section>`;
+  <section class="card"><div class="card-head"><h2>Повернуті</h2></div>${opList(closed)}</section>`;
 }
 
-const REP_TYPES = [['day', 'День'], ['week', 'Неделя'], ['month', 'Месяц'], ['year', 'Год'], ['all', 'Всё время'], ['custom', 'Свои даты']];
+const REP_TYPES = [['day', 'День'], ['week', 'Тиждень'], ['month', 'Місяць'], ['year', 'Рік'], ['all', 'Весь час'], ['custom', 'Свої дати']];
 function niceMax(v) { if (v <= 0) return 0; const p = 10 ** Math.floor(Math.log10(v)), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
 function barChart(bs) {
   const vals = bs.map(b => b.s.qty);
   const top = niceMax(Math.max(0, ...vals));
-  if (!top) return '<div class="empty">За этот период продаж нет</div>';
+  if (!top) return '<div class="empty">За цей період продажів немає</div>';
   const ticks = top % 2 ? [top, 0] : [top, top / 2, 0];
   const step = Math.ceil(bs.length / 7);
-  return `<div class="chart" role="img" aria-label="Продано штук по периодам">
+  return `<div class="chart" role="img" aria-label="Продано штук за періодами">
     ${ticks.map(t => `<div class="tick ${t === 0 ? 'zero' : ''}" style="bottom:${t / top * 100}%"><span>${num(t)}</span></div>`).join('')}
     <div class="cols">${bs.map((b, i) => {
       const v = b.s.qty;
@@ -430,8 +463,8 @@ function barChart(bs) {
 function delta(cur, prev, what) {
   if (!prev) return '';
   const d = Math.round((cur - prev) / Math.abs(prev) * 100);
-  if (!isFinite(d) || d === 0) return `<div class="d">как ${what}</div>`;
-  return `<div class="d ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : '−'}${Math.abs(d)}% к ${what}</div>`;
+  if (!isFinite(d) || d === 0) return `<div class="d">як ${what}</div>`;
+  return `<div class="d ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : '−'}${Math.abs(d)}% до ${what}</div>`;
 }
 function viewReport() {
   const r = ui.rep, [from, to] = range(r.type, r.anchor, r.custom);
@@ -442,7 +475,7 @@ function viewReport() {
   if (nav) {
     const [pf, pt] = range(r.type, shift(r.type, r.anchor, -1));
     prev = stats(pf, pt, ui.scope);
-    prevName = { day: 'прошлому дню', week: 'прошлой неделе', month: 'прошлому месяцу', year: 'прошлому году' }[r.type];
+    prevName = { day: 'минулого дня', week: 'минулого тижня', month: 'минулого місяця', year: 'минулого року' }[r.type];
   }
   const bs = buckets(r.type, from, to);
   const paySum = s.card + s.cash + s.debt;
@@ -453,100 +486,104 @@ function viewReport() {
   const ops = D.sorted.filter(o => o.date >= from && o.date <= to && inScope(o, ui.scope)).reverse();
   return `<section class="card">
     <div class="chips no-print" style="margin-bottom:16px">${REP_TYPES.map(([k, t]) => `<button class="chip ${r.type === k ? 'on' : ''}" data-act="rep-type" data-v="${k}">${t}</button>`).join('')}</div>
-    ${r.type === 'custom' ? `<div class="two no-print" style="margin-bottom:16px"><label class="field"><span>С</span><input type="date" data-custom="0" value="${r.custom[0]}"></label><label class="field"><span>По</span><input type="date" data-custom="1" value="${r.custom[1]}"></label></div>` : ''}
+    ${r.type === 'custom' ? `<div class="two no-print" style="margin-bottom:16px"><label class="field"><span>З</span><input type="date" data-custom="0" value="${r.custom[0]}"></label><label class="field"><span>По</span><input type="date" data-custom="1" value="${r.custom[1]}"></label></div>` : ''}
     <div class="period-nav">
-      ${nav ? `<button class="icon-btn no-print" data-act="rep-shift" data-d="-1" aria-label="Раньше">${ic('left')}</button>` : ''}
+      ${nav ? `<button class="icon-btn no-print" data-act="rep-shift" data-d="-1" aria-label="Раніше">${ic('left')}</button>` : ''}
       <h1>${periodLabel(r.type, r.anchor, r.custom)}</h1>
-      ${nav ? `<button class="icon-btn no-print" data-act="rep-shift" data-d="1" aria-label="Позже" ${isNow ? 'disabled style="opacity:.3"' : ''}>${ic('right')}</button>` : ''}
+      ${nav ? `<button class="icon-btn no-print" data-act="rep-shift" data-d="1" aria-label="Пізніше" ${isNow ? 'disabled style="opacity:.3"' : ''}>${ic('right')}</button>` : ''}
     </div>
   </section>
   <section class="kpis">
-    <div class="tile dark"><div class="eyebrow">Продано</div><div class="v">${pcs(s.qty)}</div><div class="d" style="color:inherit;opacity:.75">${num(s.deals)} ${plural(s.deals, 'сделка', 'сделки', 'сделок')}</div></div>
-    <div class="tile"><div class="eyebrow">Динамика</div><div class="v">${prev && prev.qty ? `${s.qty >= prev.qty ? '+' : '−'}${Math.abs(Math.round((s.qty - prev.qty) / prev.qty * 100))}%` : '—'}</div><div class="d">${prev && prev.qty ? `к ${prevName}` : 'сравнить не с чем'}</div></div>
-    <div class="tile"><div class="eyebrow">Пришло</div><div class="v">${pcs(s.inQty)}</div><div class="d">за период</div></div>
-    <div class="tile"><div class="eyebrow">Списано</div><div class="v">${pcs(s.offQty)}</div><div class="d">за период</div></div>
+    <div class="tile dark"><div class="eyebrow">Продано</div><div class="v">${pcs(s.qty)}</div><div class="d" style="color:inherit;opacity:.75">${num(s.deals)} ${plural(s.deals, 'угода', 'угоди', 'угод')}</div></div>
+    <div class="tile"><div class="eyebrow">Динаміка</div><div class="v">${prev && prev.qty ? `${s.qty >= prev.qty ? '+' : '−'}${Math.abs(Math.round((s.qty - prev.qty) / prev.qty * 100))}%` : '—'}</div><div class="d">${prev && prev.qty ? `до ${prevName}` : 'порівняти немає з чим'}</div></div>
+    <div class="tile"><div class="eyebrow">На картку</div><div class="v">${pcs(s.card)}</div><div class="d">${pct(s.card)} продажів</div></div>
+    <div class="tile"><div class="eyebrow">Готівкою</div><div class="v">${pcs(s.cash)}</div><div class="d">${pct(s.cash)} продажів</div></div>
+    <div class="tile ${s.debt ? 'peach' : ''}"><div class="eyebrow">Віддано у борг</div><div class="v">${pcs(s.debt)}</div><div class="d">${s.debt ? (s.debtOpen ? `не повернули ${pcs(s.debtOpen)}` : 'все повернули') : 'за період'}</div></div>
+    <div class="tile"><div class="eyebrow">Прийшло</div><div class="v">${pcs(s.inQty)}</div><div class="d">за період</div></div>
+    <div class="tile"><div class="eyebrow">Списано</div><div class="v">${pcs(s.offQty)}</div><div class="d">за період</div></div>
   </section>
-  ${bs.length ? `<section class="card"><div class="card-head"><h2>Продано ${bs[0].from === bs[0].to ? 'по дням' : 'по месяцам'}</h2></div>
+  ${bs.length ? `<section class="card"><div class="card-head"><h2>Продано ${bs[0].from === bs[0].to ? 'по днях' : 'по місяцях'}</h2></div>
     ${barChart(bs)}</section>` : ''}
   <section class="split">
-    <div class="card"><div class="card-head"><h2>Как платили</h2></div>
+    <div class="card"><div class="card-head"><h2>Як платили</h2></div>
       ${paySum ? `<div class="stack">${[['card', s.card], ['cash', s.cash], ['debt', s.debt]].filter(x => x[1] > 0).map(([k, v]) => `<i class="c-${k}" style="flex:${v}"></i>`).join('')}</div>` : ''}
       <div class="legend">
-        <div><i class="c-card"></i><span>На карту</span><b>${pcs(s.card)}</b><span>${pct(s.card)}</span></div>
-        <div><i class="c-cash"></i><span>Наличными</span><b>${pcs(s.cash)}</b><span>${pct(s.cash)}</span></div>
-        <div><i class="c-debt"></i><span>В долг</span><b>${pcs(s.debt)}</b><span>${pct(s.debt)}</span></div>
+        <div><i class="c-card"></i><span>На картку</span><b>${pcs(s.card)}</b><span>${pct(s.card)}</span></div>
+        <div><i class="c-cash"></i><span>Готівкою</span><b>${pcs(s.cash)}</b><span>${pct(s.cash)}</span></div>
+        <div><i class="c-debt"></i><span>У борг</span><b>${pcs(s.debt)}</b><span>${pct(s.debt)}</span></div>
       </div>
     </div>
-    <div class="card"><div class="card-head"><h2>Итог</h2></div>
+    <div class="card"><div class="card-head"><h2>Підсумок</h2></div>
       <div class="rows">
-        <div><span>Пришло</span><b>+${pcs(s.inQty)}</b></div>
+        <div><span>Прийшло</span><b>+${pcs(s.inQty)}</b></div>
         <div><span>Продано</span><b>−${pcs(s.qty)}</b></div>
         <div><span>Списано${reasons.length ? ' (' + reasons.map(([k, v]) => `${esc(k.toLowerCase())} ${v}`).join(', ') + ')' : ''}</span><b>−${pcs(s.offQty)}</b></div>
-        <div class="total"><span>Изменение остатка</span><b>${change > 0 ? '+' : change < 0 ? '−' : ''}${pcs(Math.abs(change))}</b></div>
-        <div><span>Сейчас в наличии</span><b>${pcs(scopeStock(ui.scope).qty)}</b></div>
+        <div class="total"><span>Зміна залишку</span><b>${change > 0 ? '+' : change < 0 ? '−' : ''}${pcs(Math.abs(change))}</b></div>
+        <div><span>Зараз в наявності</span><b>${pcs(scopeStock(ui.scope).qty)}</b></div>
       </div>
     </div>
   </section>
-  ${rows.length > 1 ? `<section class="card"><div class="card-head"><h2>Сводка</h2></div><div class="scroll-x"><table class="table">
-    <thead><tr><th>Период</th><th>Продано</th><th>Приход</th><th>Списано</th></tr></thead>
-    <tbody>${rows.map(b => `<tr><td>${esc(b.label)}</td><td>${num(b.s.qty)}</td><td>${b.s.inQty ? num(b.s.inQty) : ''}</td><td>${b.s.offQty ? num(b.s.offQty) : ''}</td></tr>`).join('')}</tbody>
-    <tfoot><tr><td>Всего</td><td>${num(s.qty)}</td><td>${num(s.inQty)}</td><td>${num(s.offQty)}</td></tr></tfoot>
+  ${rows.length > 1 ? `<section class="card"><div class="card-head"><h2>Зведення</h2></div><div class="scroll-x"><table class="table">
+    <thead><tr><th>Період</th><th>Продано</th><th>Картка</th><th>Готівка</th><th>У борг</th><th>Прихід</th><th>Списано</th></tr></thead>
+    <tbody>${rows.map(b => `<tr><td>${esc(b.label)}</td><td>${num(b.s.qty)}</td><td>${b.s.card || ''}</td><td>${b.s.cash || ''}</td><td>${b.s.debt || ''}</td><td>${b.s.inQty ? num(b.s.inQty) : ''}</td><td>${b.s.offQty ? num(b.s.offQty) : ''}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td>Всього</td><td>${num(s.qty)}</td><td>${num(s.card)}</td><td>${num(s.cash)}</td><td>${num(s.debt)}</td><td>${num(s.inQty)}</td><td>${num(s.offQty)}</td></tr></tfoot>
   </table></div></section>` : ''}
-  <section class="card"><div class="card-head"><h2>Операции за период</h2><div class="stack-btns no-print"><button class="btn small" data-act="csv">Скачать для Excel</button><button class="btn small" data-act="print">Печать</button></div></div>${opList(ops, true)}</section>`;
+  <section class="card"><div class="card-head"><h2>Операції за період</h2><div class="stack-btns no-print"><button class="btn small" data-act="csv">Завантажити для Excel</button><button class="btn small" data-act="print">Друк</button></div></div>${opList(ops, true)}</section>`;
 }
 
 function viewSettings() {
   const st = state.settings;
-  return `<section class="card"><div class="card-head"><h2>Товары</h2><button class="btn small" data-act="add-product">+ Товар</button></div>
+  return `<section class="card"><div class="card-head"><h2>Товари</h2><button class="btn small" data-act="add-product">+ Товар</button></div>
     ${state.products.map(p => `<div class="prod" data-pid="${p.id}">
-      <label class="field"><span>Название</span><input type="text" data-prod="name" maxlength="30" value="${esc(p.name)}"></label>
-      <button class="icon-btn" data-act="del-product" data-id="${p.id}" aria-label="Удалить товар" title="Удалить" ${state.products.length < 2 ? 'disabled style="opacity:.3"' : ''}>${ic('trash')}</button>
+      <label class="field"><span>Назва</span><input type="text" data-prod="name" maxlength="30" value="${esc(p.name)}"></label>
+      <button class="icon-btn" data-act="del-product" data-id="${p.id}" aria-label="Видалити товар" title="Видалити" ${state.products.length < 2 ? 'disabled style="opacity:.3"' : ''}>${ic('trash')}</button>
     </div>`).join('')}
   </section>
   <section class="card"><div class="card-head"><h2>Правила</h2></div><div class="form">
     <div class="two">
-      <label class="field"><span>Предупреждать, когда осталось, шт</span><input type="number" inputmode="numeric" min="0" data-set="lowStock" value="${st.lowStock}"></label>
-      <label class="field"><span>Долг просрочен через, дней</span><input type="number" inputmode="numeric" min="1" data-set="debtDays" value="${st.debtDays}"></label>
+      <label class="field"><span>Попереджати, коли залишилось, шт</span><input type="number" inputmode="numeric" min="0" data-set="lowStock" value="${st.lowStock}"></label>
+      <label class="field"><span>Борг прострочено через, днів</span><input type="number" inputmode="numeric" min="1" data-set="debtDays" value="${st.debtDays}"></label>
     </div>
   </div></section>
   <section class="split">
-    <div class="card"><div class="card-head"><h2>Оформление</h2></div>
-      <div class="seg full">${[['auto', 'Как в системе'], ['light', 'Светлая'], ['dark', 'Тёмная']].map(([k, t]) => `<button data-act="theme" data-v="${k}" class="${st.theme === k ? 'on' : ''}">${t}</button>`).join('')}</div></div>
-    <div class="card"><div class="card-head"><h2>Сервер</h2>${connected() ? '<span class="badge ok">подключён</span>' : ''}</div>
+    <div class="card"><div class="card-head"><h2>Оформлення</h2></div>
+      <div class="seg full">${[['auto', 'Як у системі'], ['light', 'Світла'], ['dark', 'Темна']].map(([k, t]) => `<button data-act="theme" data-v="${k}" class="${st.theme === k ? 'on' : ''}">${t}</button>`).join('')}</div></div>
+    <div class="card"><div class="card-head"><h2>Сервер</h2>${connected() ? '<span class="badge ok">підключено</span>' : ''}</div>
       ${connected()
         ? `<p class="small" id="syncLine" style="color:var(--body);margin-bottom:16px">${esc(syncText())}</p>
-           <div class="stack-btns"><button class="btn primary" data-act="sync-now">Обменяться сейчас</button><button class="btn" data-act="sync-off">Отключить</button></div>`
-        : `<p class="small" style="color:var(--body);margin-bottom:16px">Записи будут храниться в твоей Google Таблице и совпадать на всех устройствах. Как получить адрес и пароль — в файле backend/README.md.</p>
+           <div class="stack-btns"><button class="btn primary" data-act="sync-now">Обмінятися зараз</button><button class="btn" data-act="sync-off">Відключити</button></div>`
+        : `<p class="small" style="color:var(--body);margin-bottom:16px">Записи зберігатимуться у твоїй Google Таблиці й збігатимуться на всіх пристроях. Як отримати адресу й пароль — у файлі backend/README.md.</p>
            <form class="form" data-form="connect" autocomplete="off">
-             <label class="field"><span>Адрес сервера</span><input name="url" type="text" inputmode="url" placeholder="https://script.google.com/macros/s/…/exec" required></label>
+             <label class="field"><span>Адреса сервера</span><input name="url" type="text" inputmode="url" placeholder="https://script.google.com/macros/s/…/exec" required></label>
              <label class="field"><span>Пароль сервера</span><input name="token" type="password" autocomplete="off" required></label>
-             <button class="btn primary">Подключить</button></form>`}
+             <button class="btn primary">Підключити</button></form>`}
     </div>
   </section>
   <section class="split">
-    <div class="card"><div class="card-head"><h2>Код на вход</h2></div>
-      <p class="small" style="color:var(--body);margin-bottom:16px">${st.pin ? 'Код включён: его спросят при открытии сайта.' : 'Сайт будет спрашивать код при открытии. Это защита от случайного взгляда, а не шифрование.'}</p>
-      <div class="stack-btns"><button class="btn outline" data-act="pin">${st.pin ? 'Сменить код' : 'Поставить код'}</button>${st.pin ? '<button class="btn" data-act="pin-off">Убрать код</button>' : ''}</div></div>
-    <div class="card"><div class="card-head"><h2>Копия данных</h2></div>
-      <p class="small" style="color:var(--body);margin-bottom:16px">${connected() ? 'Записи лежат на сервере и на этом устройстве. Копия в файл — запасной вариант.' : 'Пока сервер не подключён, записи хранятся только в этом браузере. Сохраняй копию в файл, чтобы не потерять их.'}</p>
-      <div class="stack-btns"><button class="btn primary" data-act="backup">Сохранить копию</button><button class="btn outline" data-act="restore">Загрузить из копии</button><input type="file" id="restoreFile" accept="application/json,.json" hidden></div></div>
+    <div class="card"><div class="card-head"><h2>Код на вхід</h2></div>
+      <p class="small" style="color:var(--body);margin-bottom:16px">${st.pin ? 'Код увімкнено: його запитають під час відкриття сайту.' : 'Сайт питатиме код під час відкриття. Це захист від випадкового погляду, а не шифрування.'}</p>
+      <div class="stack-btns"><button class="btn outline" data-act="pin">${st.pin ? 'Змінити код' : 'Встановити код'}</button>${st.pin ? '<button class="btn" data-act="pin-off">Прибрати код</button>' : ''}</div></div>
+    <div class="card"><div class="card-head"><h2>Копія даних</h2></div>
+      <p class="small" style="color:var(--body);margin-bottom:16px">${connected() ? 'Записи лежать на сервері й на цьому пристрої. Копія у файл — запасний варіант.' : 'Поки сервер не підключено, записи зберігаються лише в цьому браузері. Зберігай копію у файл, щоб не втратити їх.'}</p>
+      <div class="stack-btns"><button class="btn primary" data-act="backup">Зберегти копію</button><button class="btn outline" data-act="restore">Завантажити з копії</button><input type="file" id="restoreFile" accept="application/json,.json" hidden></div></div>
   </section>
-  <section class="card"><div class="card-head"><h2>Опасная зона</h2></div><button class="btn danger" data-act="wipe">Стереть все записи</button>
-    <p class="caption" style="margin-top:16px">Остаток · версия ${VERSION} · записей: ${state.ops.length}</p></section>`;
+  <section class="card"><div class="card-head"><h2>Небезпечна зона</h2></div><button class="btn danger" data-act="wipe">Стерти всі записи</button>
+    <p class="caption" style="margin-top:16px">Залишок · версія ${VERSION} · записів: ${state.ops.length}</p></section>`;
 }
 
 /* ── Отрисовка ── */
 function render() {
   if (!VIEWS.some(v => v[0] === ui.view) && ui.view !== 'settings') ui.view = 'home';
   if (state.products.length < 2 || (ui.scope !== 'all' && !product(ui.scope))) ui.scope = state.products[0].id;
-  const nDebts = openDebts('all').length;
-  $('#tabs').innerHTML = VIEWS.map(([k, t]) => `<a href="#${k}" class="${ui.view === k ? 'on' : ''}"><span class="pill">${ic(k)}${k === 'debts' && nDebts ? `<span class="dot">${nDebts}</span>` : ''}</span>${t}</a>`).join('');
+  const nDebts = openDebts('all').length, nOrders = openOrders('all').length;
+  const dots = { debts: nDebts, orders: nOrders };
+  $('#tabs').innerHTML = VIEWS.map(([k, t]) => `<a href="#${k}" class="${ui.view === k ? 'on' : ''}"><span class="pill">${ic(k)}${dots[k] ? `<span class="dot ${k}">${dots[k]}</span>` : ''}</span>${t}</a>`).join('');
   $('#gearBtn').innerHTML = ic('gear');
   $('#syncBtn').innerHTML = ic('cloud'); $('#syncBtn').hidden = !connected();
   $('#gearBtn').classList.toggle('on', ui.view === 'settings');
   $('#scope').innerHTML = state.products.length > 1 && ui.view !== 'settings'
-    ? [['all', 'Все товары'], ...state.products.map(p => [p.id, p.name])].map(([k, t]) => `<button class="chip ${ui.scope === k ? 'on' : ''}" data-act="scope" data-v="${k}">${esc(t)}</button>`).join('') : '';
-  $('#app').innerHTML = { home: viewHome, stock: viewStock, sales: viewSales, debts: viewDebts, report: viewReport, settings: viewSettings }[ui.view]();
+    ? [['all', 'Усі товари'], ...state.products.map(p => [p.id, p.name])].map(([k, t]) => `<button class="chip ${ui.scope === k ? 'on' : ''}" data-act="scope" data-v="${k}">${esc(t)}</button>`).join('') : '';
+  $('#app').innerHTML = { home: viewHome, stock: viewStock, sales: viewSales, orders: viewOrders, debts: viewDebts, report: viewReport, settings: viewSettings }[ui.view]();
   dealOut(); stockOut();
   $('#tip').hidden = true;
 }
@@ -596,12 +633,12 @@ function setSync(status, err) {
   const line = $('#syncLine'); if (line) line.textContent = syncText();
 }
 function syncText() {
-  if (sync.status === 'busy') return 'Идёт обмен с сервером…';
-  if (sync.status === 'error') return 'Не получилось: ' + sync.err;
-  if (sync.status === 'offline') return 'Нет интернета. Записи сохраняются на устройстве и уйдут на сервер позже.';
-  if (!state.sync.at) return 'Ещё не обменивались';
+  if (sync.status === 'busy') return 'Триває обмін із сервером…';
+  if (sync.status === 'error') return 'Не вдалося: ' + sync.err;
+  if (sync.status === 'offline') return 'Немає інтернету. Записи зберігаються на пристрої й підуть на сервер пізніше.';
+  if (!state.sync.at) return 'Ще не обмінювалися';
   const d = new Date(state.sync.at);
-  return `Данные на сервере. Последний обмен: ${iso(d) === today() ? 'сегодня' : fmtDate(iso(d))} в ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `Дані на сервері. Останній обмін: ${iso(d) === today() ? 'сьогодні' : fmtDate(iso(d))} о ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 function scheduleSync() { if (!connected()) return; clearTimeout(sync.timer); sync.timer = setTimeout(syncNow, 1200); }
 async function syncNow() {
@@ -620,8 +657,8 @@ async function syncNow() {
     let res, j;
     // Тело без заголовка JSON — так браузер не делает предварительный запрос, который Apps Script не понимает
     try { res = await fetch(state.sync.url, { method: 'POST', body: JSON.stringify(body), redirect: 'follow' }); }
-    catch (e) { throw new Error('нет связи с сервером'); }
-    try { j = await res.json(); } catch (e) { throw new Error('сервер ответил непонятно — проверь адрес, он должен заканчиваться на /exec'); }
+    catch (e) { throw new Error('немає зв’язку із сервером'); }
+    try { j = await res.json(); } catch (e) { throw new Error('сервер відповів незрозуміло — перевір адресу, вона має закінчуватися на /exec'); }
     if (j.error) throw new Error(j.error);
     let changed = merge('products', j.data && j.data.products);
     changed = merge('ops', j.data && j.data.ops) || changed;
@@ -670,30 +707,34 @@ function editDlg(id) {
   const qty = '<label class="field"><span>Штук</span><input name="qty" type="number" inputmode="numeric" min="1" step="1" value="' + op.qty + '" required></label>';
   let body, title;
   if (op.type === 'in') {
-    title = 'Приход';
+    title = 'Прихід';
     body = qty + common;
   } else if (op.type === 'writeoff') {
-    title = 'Списание';
+    title = 'Списання';
     body = `${qty}
       <label class="field"><span>Причина</span><select name="reason">${REASONS.map(r => `<option ${op.reason === r ? 'selected' : ''}>${r}</option>`).join('')}</select></label>${common}`;
+  } else if (op.type === 'order') {
+    title = 'Замовлення';
+    body = `${qty}
+      <label class="field"><span>Примітка</span><input name="note" type="text" maxlength="40" value="${esc(op.note || '')}"></label>${common}`;
   } else {
-    title = 'Продажа';
+    title = 'Продаж';
     body = `${qty}
       <label class="field"><span>Оплата</span><select name="pay">${Object.entries(PAY).map(([k, t]) => `<option value="${k}" ${op.pay === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
-      <label class="field"><span>Пометка</span><input name="note" type="text" maxlength="40" value="${esc(op.note || '')}"></label>${common}
-      ${op.pay === 'debt' ? `<label class="check"><input type="checkbox" name="returned" ${op._left ? '' : 'checked'}> Долг возвращён</label>` : ''}`;
+      <label class="field"><span>Примітка</span><input name="note" type="text" maxlength="40" value="${esc(op.note || '')}"></label>${common}
+      ${op.pay === 'debt' ? `<label class="check"><input type="checkbox" name="returned" ${op._left ? '' : 'checked'}> Борг повернули</label>` : ''}`;
   }
   openDlg(`<form class="form" data-form="edit" data-id="${op.id}"><h2>${title}</h2>${body}
-    <div class="dlg-acts"><button type="button" class="btn danger" data-act="del-op" data-id="${op.id}">Удалить</button>
-    <span class="stack-btns"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary">Сохранить</button></span></div></form>`);
+    <div class="dlg-acts"><button type="button" class="btn danger" data-act="del-op" data-id="${op.id}">Видалити</button>
+    <span class="stack-btns"><button type="button" class="btn" data-act="close">Скасувати</button><button class="btn primary">Зберегти</button></span></div></form>`);
 }
 const paidFull = op => [{ id: uid(), date: today(), qty: op.qty, pay: 'cash' }];
 function pinDlg() {
-  openDlg(`<form class="form" data-form="pin"><h2>Код на вход</h2>
-    <label class="field"><span>Новый код, от 4 цифр</span><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" autocomplete="new-password" required></label>
-    <label class="field"><span>Ещё раз</span><input name="pin2" type="password" inputmode="numeric" minlength="4" maxlength="8" autocomplete="new-password" required></label>
-    <p class="caption">Если забудешь код, данные можно будет вернуть только из сохранённой копии.</p>
-    <div class="dlg-acts"><button type="button" class="btn" data-act="close">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
+  openDlg(`<form class="form" data-form="pin"><h2>Код на вхід</h2>
+    <label class="field"><span>Новий код, від 4 цифр</span><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" autocomplete="new-password" required></label>
+    <label class="field"><span>Ще раз</span><input name="pin2" type="password" inputmode="numeric" minlength="4" maxlength="8" autocomplete="new-password" required></label>
+    <p class="caption">Якщо забудеш код, дані можна буде повернути лише зі збереженої копії.</p>
+    <div class="dlg-acts"><button type="button" class="btn" data-act="close">Скасувати</button><button class="btn primary">Зберегти</button></div></form>`);
 }
 
 /* ── Код на вход ── */
@@ -705,7 +746,7 @@ function lockIfNeeded() {
   const pin = state.settings.pin, lock = $('#lock');
   if (!pin || sessionStorage.getItem('ostatok.open') === '1') { lock.hidden = true; return; }
   lock.hidden = false;
-  lock.innerHTML = `<form data-form="unlock"><div class="logo">Остаток</div><input name="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="Код" aria-label="Код" autofocus><button class="btn primary wide">Войти</button><div class="small" id="lockMsg">&nbsp;</div></form>`;
+  lock.innerHTML = `<form data-form="unlock"><div class="logo">Залишок</div><input name="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="Код" aria-label="Код" autofocus><button class="btn primary wide">Увійти</button><div class="small" id="lockMsg">&nbsp;</div></form>`;
 }
 
 /* ── Файлы ── */
@@ -717,15 +758,16 @@ function download(name, text, type) {
 }
 function exportCsv() {
   const r = ui.rep, [from, to] = range(r.type, r.anchor, r.custom);
-  const T = { in: 'Приход', writeoff: 'Списание', sale: 'Продажа' };
+  const T = { in: 'Прихід', writeoff: 'Списання', sale: 'Продаж', order: 'Замовлення' };
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const rows = [['Дата', 'Операция', 'Товар', 'Штук', 'Оплата', 'Долг', 'Пометка']];
+  const rows = [['Дата', 'Операція', 'Товар', 'Штук', 'Оплата', 'Борг', 'Примітка']];
   for (const o of D.sorted) {
     if (o.date < from || o.date > to || !inScope(o, ui.scope)) continue;
     const name = product(o.productId)?.name || '';
     if (o.type === 'in') rows.push([o.date, T.in, name, o.qty, '', '', '']);
     else if (o.type === 'writeoff') rows.push([o.date, T.writeoff, name, o.qty, '', '', o.reason || '']);
-    else rows.push([o.date, T.sale, name, o.qty, PAY[o.pay], o.pay === 'debt' ? (o._left ? 'не возвращён' : 'возвращён') : '', o.note || '']);
+    else if (o.type === 'order') rows.push([o.date, T.order, name, o.qty, '', 'не закрите', o.note || '']);
+    else rows.push([o.date, T.sale, name, o.qty, PAY[o.pay], o.pay === 'debt' ? (o._left ? 'не повернули' : 'повернули') : '', o.note || '']);
   }
   download(`ostatok-${from === '0000-01-01' ? 'vse' : from + '_' + to}.csv`, '\ufeff' + rows.map(r => r.map(q).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
 }
@@ -751,12 +793,25 @@ document.addEventListener('click', e => {
     case 'edit': editDlg(id); break;
     case 'repay': {
       const op = state.ops.find(o => o.id === id); if (!op) break;
-      op.payments = paidFull(op); op.u = now(); save(); render(); toast('Долг возвращён'); break;
+      op.payments = paidFull(op); op.u = now(); save(); render(); toast('Борг повернули'); break;
+    }
+    case 'make-order': {
+      const f = ui.sale, qty = Math.floor(+f.qty) || 0;
+      if (qty < 1) { toast('Вкажи кількість', true); break; }
+      if (qty > free(f.pid)) { toast(`Вільно лише ${num(Math.max(0, free(f.pid)))} шт`, true); break; }
+      state.ops.push({ id: uid(), type: 'order', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, base: 0, disc: 0, price: 0, pay: '', note: f.note.trim(), payments: [], u: now() });
+      save(); resetSale(f); render(); toast(`Замовлення записано: ${pcs(qty)}`); break;
+    }
+    case 'close-order': {
+      const op = state.ops.find(o => o.id === id && o.type === 'order'); if (!op) break;
+      if (op.qty > D.stock[op.productId].qty) { toast(`В наявності лише ${num(Math.max(0, D.stock[op.productId].qty))} шт`, true); break; }
+      Object.assign(op, { type: 'sale', pay: v, date: today(), ts: Date.now(), payments: [], u: now() });
+      save(); render(); toast(`${v === 'debt' ? 'Замовлення закрито, записано у борг' : 'Замовлення закрито, продано'}: ${pcs(op.qty)}`); break;
     }
     case 'close': dlg.close(); break;
     case 'del-op':
-      if (!b.classList.contains('sure')) { b.classList.add('sure'); b.textContent = 'Точно удалить?'; break; }
-      state.gone.ops[id] = now(); state.ops = state.ops.filter(o => o.id !== id); save(); dlg.close(); render(); toast('Запись удалена'); break;
+      if (!b.classList.contains('sure')) { b.classList.add('sure'); b.textContent = 'Точно видалити?'; break; }
+      state.gone.ops[id] = now(); state.ops = state.ops.filter(o => o.id !== id); save(); dlg.close(); render(); toast('Запис видалено'); break;
     case 'rep-type': ui.rep.type = v; ui.rep.anchor = today(); render(); break;
     case 'rep-shift': if (!b.disabled) { ui.rep.anchor = shift(ui.rep.type, ui.rep.anchor, +b.dataset.d); render(); } break;
     case 'csv': exportCsv(); break;
@@ -765,22 +820,22 @@ document.addEventListener('click', e => {
     case 'del-product': {
       if (state.products.length < 2) break;
       const n = state.ops.filter(o => o.productId === id).length;
-      if (!b.classList.contains('on')) { b.classList.add('on'); toast(n ? `Нажми ещё раз: удалится товар и его записи (${n})` : 'Нажми ещё раз, чтобы удалить товар', true); break; }
+      if (!b.classList.contains('on')) { b.classList.add('on'); toast(n ? `Натисни ще раз: видалиться товар і його записи (${n})` : 'Натисни ще раз, щоб видалити товар', true); break; }
       const t = now(); state.gone.products[id] = t; state.ops.forEach(o => { if (o.productId === id) state.gone.ops[o.id] = t; });
       state.products = state.products.filter(p => p.id !== id); state.ops = state.ops.filter(o => o.productId !== id);
       save(); resetSale(); resetStockForms(); render(); break;
     }
     case 'theme': state.settings.theme = v; saveLocal(); applyTheme(); render(); break;
-    case 'sync-now': syncNow().then(ok => toast(ok ? 'Данные на сервере' : syncText(), !ok)); break;
-    case 'sync-off': state.sync.url = ''; state.sync.token = ''; saveLocal(); setSync('idle'); render(); toast('Сервер отключён, записи остались на устройстве'); break;
+    case 'sync-now': syncNow().then(ok => toast(ok ? 'Дані на сервері' : syncText(), !ok)); break;
+    case 'sync-off': state.sync.url = ''; state.sync.token = ''; saveLocal(); setSync('idle'); render(); toast('Сервер відключено, записи залишилися на пристрої'); break;
     case 'pin': pinDlg(); break;
-    case 'pin-off': state.settings.pin = null; save(); render(); toast('Код убран'); break;
+    case 'pin-off': state.settings.pin = null; save(); render(); toast('Код прибрано'); break;
     case 'backup': download(`ostatok-kopiya-${today()}.json`, JSON.stringify(Object.assign({}, state, { sync: undefined }), (k, v) => k[0] === '_' ? undefined : v), 'application/json'); break;
     case 'restore': $('#restoreFile').click(); break;
     case 'wipe':
-      if (!b.classList.contains('sure')) { b.classList.add('sure'); b.textContent = 'Точно стереть все записи?'; break; }
+      if (!b.classList.contains('sure')) { b.classList.add('sure'); b.textContent = 'Точно стерти всі записи?'; break; }
       { const t = now(); state.ops.forEach(o => { state.gone.ops[o.id] = t; }); state.ops = []; }
-      save(); resetSale(); resetStockForms(); render(); toast('Записи стёрты'); break;
+      save(); resetSale(); resetStockForms(); render(); toast('Записи стерто'); break;
   }
 });
 
@@ -789,7 +844,7 @@ document.addEventListener('input', e => {
   if (form && form.dataset.form === 'sale') {
     const f = ui.sale;
     if (t.name === 'pid') f.pid = t.value;
-    else if (t.name === 'pay') { f.pay = t.value; $('#noteField').hidden = f.pay !== 'debt'; }
+    else if (t.name === 'pay') f.pay = t.value;
     else f[t.name] = t.value;
     dealOut();
   } else if (form && (form.dataset.form === 'in' || form.dataset.form === 'off')) {
@@ -804,12 +859,12 @@ document.addEventListener('change', e => {
   if (t.dataset.set) {
     const k = t.dataset.set;
     state.settings[k] = Math.max(k === 'debtDays' ? 1 : 0, Math.min(1e6, Math.floor(+t.value) || 0));
-    state.settingsAt = now(); save(); toast('Сохранено');
+    state.settingsAt = now(); save(); toast('Збережено');
   } else if (t.dataset.prod) {
     const p = product(t.closest('[data-pid]').dataset.pid);
     p.name = t.value.trim() || 'Товар';
     p.u = now();
-    save(); resetSale(); toast('Сохранено');
+    save(); resetSale(); toast('Збережено');
   } else if (t.dataset.custom) {
     if (t.value) { ui.rep.custom[+t.dataset.custom] = t.value; render(); }
   } else if (t.id === 'restoreFile' && t.files[0]) {
@@ -820,8 +875,8 @@ document.addEventListener('change', e => {
       // Копия становится самой свежей версией: при обмене она перезапишет то, что лежит на сервере
       { const t = now(); s.ops.forEach(o => { o.u = t; }); s.products.forEach(x => { x.u = t; }); s.settingsAt = t; s.sync = state.sync; s.gone = state.gone; }
       state = s; save(); ui.scope = state.products.length > 1 ? 'all' : state.products[0].id; resetSale(); resetStockForms(); render();
-      toast(`Загружено записей: ${state.ops.length}`);
-    }).catch(() => toast('Это не файл копии «Остатка»', true));
+      toast(`Завантажено записів: ${state.ops.length}`);
+    }).catch(() => toast('Це не файл копії «Залишку»', true));
     t.value = '';
   }
 });
@@ -833,36 +888,37 @@ document.addEventListener('submit', async e => {
   const int = v => Math.floor(+v || 0);
   if (kind === 'sale') {
     const f = ui.sale, qty = int(f.qty), s = D.stock[f.pid];
-    if (qty < 1) return toast('Укажи количество', true);
-    if (qty > s.qty) return toast(`В наличии только ${num(Math.max(0, s.qty))} шт`, true);
-    const op = { id: uid(), type: 'sale', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, base: 0, disc: 0, price: 0, pay: f.pay, note: f.pay === 'debt' ? f.note.trim() : '', payments: [], u: now() };
+    if (qty < 1) return toast('Вкажи кількість', true);
+    if (qty > s.qty - s.held) return toast(`${s.held ? 'Вільно' : 'В наявності'} лише ${num(Math.max(0, s.qty - s.held))} шт`, true);
+    const op = { id: uid(), type: 'sale', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, base: 0, disc: 0, price: 0, pay: f.pay, note: f.note.trim(), payments: [], u: now() };
     state.ops.push(op); save(); resetSale(f); render();
-    toast(`${op.pay === 'debt' ? 'Записано в долг' : 'Продано'}: ${pcs(qty)}`);
+    toast(`${op.pay === 'debt' ? 'Записано у борг' : 'Продано'}: ${pcs(qty)}`);
   } else if (kind === 'in') {
     const f = ui.inForm, qty = int(f.qty);
-    if (qty < 1) return toast('Укажи количество', true);
+    if (qty < 1) return toast('Вкажи кількість', true);
     state.ops.push({ id: uid(), type: 'in', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, cost: 0, u: now() });
-    save(); resetStockForms(); render(); toast(`Приход: +${num(qty)} шт`);
+    save(); resetStockForms(); render(); toast(`Прихід: +${num(qty)} шт`);
   } else if (kind === 'off') {
     const f = ui.offForm, qty = int(f.qty), s = D.stock[f.pid];
-    if (qty < 1) return toast('Укажи количество', true);
-    if (qty > s.qty) return toast(`В наличии только ${num(Math.max(0, s.qty))} шт`, true);
+    if (qty < 1) return toast('Вкажи кількість', true);
+    if (qty > s.qty - s.held) return toast(`${s.held ? 'Вільно' : 'В наявності'} лише ${num(Math.max(0, s.qty - s.held))} шт`, true);
     state.ops.push({ id: uid(), type: 'writeoff', productId: f.pid, date: f.date || today(), ts: Date.now(), qty, reason: f.reason, u: now() });
     save(); resetStockForms(); render(); toast(`Списано: ${num(qty)} шт`);
   } else if (kind === 'edit') {
     const op = state.ops.find(o => o.id === form.dataset.id); if (!op) return;
-    const qty = int(fd.qty); if (qty < 1) return toast('Укажи количество', true);
+    const qty = int(fd.qty); if (qty < 1) return toast('Вкажи кількість', true);
     op.qty = qty; op.date = fd.date || op.date; op.u = now();
     if (op.type === 'writeoff') op.reason = fd.reason;
+    else if (op.type === 'order') op.note = fd.note.trim();
     else if (op.type === 'sale') {
       op.note = fd.note.trim();
       if (op.pay !== fd.pay) { op.pay = fd.pay; op.payments = []; }
       else if (op.pay === 'debt') op.payments = fd.returned ? paidFull(op) : [];
     }
-    save(); dlg.close(); render(); toast('Сохранено');
+    save(); dlg.close(); render(); toast('Збережено');
   } else if (kind === 'connect') {
     const url = fd.url.trim(), token = fd.token;
-    if (!/^https:\/\/\S+$/.test(url)) return toast('Адрес должен начинаться с https://', true);
+    if (!/^https:\/\/\S+$/.test(url)) return toast('Адреса має починатися з https://', true);
     // Записи, сделанные до подключения, помечаем временем — так они уйдут на сервер
     const t = now();
     for (const r of [...state.ops, ...state.products]) if (r.u === undefined) r.u = t;
@@ -870,17 +926,17 @@ document.addEventListener('submit', async e => {
     state.sync = { url, token, last: '', at: '' };
     const ok = await syncNow();
     if (!ok) { const why = syncText(); state.sync.url = ''; state.sync.token = ''; saveLocal(); setSync('idle'); return toast(why, true); }
-    render(); toast('Сервер подключён');
+    render(); toast('Сервер підключено');
   } else if (kind === 'pin') {
-    if (!/^\d{4,8}$/.test(fd.pin)) return toast('Код — от 4 до 8 цифр', true);
-    if (fd.pin !== fd.pin2) return toast('Коды не совпадают', true);
+    if (!/^\d{4,8}$/.test(fd.pin)) return toast('Код — від 4 до 8 цифр', true);
+    if (fd.pin !== fd.pin2) return toast('Коди не збігаються', true);
     const salt = uid();
     state.settings.pin = { salt, hash: await hashPin(fd.pin, salt) };
-    sessionStorage.setItem('ostatok.open', '1'); save(); dlg.close(); render(); toast('Код установлен');
+    sessionStorage.setItem('ostatok.open', '1'); save(); dlg.close(); render(); toast('Код встановлено');
   } else if (kind === 'unlock') {
     const p = state.settings.pin;
     if (await hashPin(fd.pin, p.salt) === p.hash) { sessionStorage.setItem('ostatok.open', '1'); lockIfNeeded(); }
-    else { $('#lockMsg').textContent = 'Неверный код'; form.elements.pin.value = ''; form.elements.pin.focus(); }
+    else { $('#lockMsg').textContent = 'Невірний код'; form.elements.pin.value = ''; form.elements.pin.focus(); }
   }
 });
 

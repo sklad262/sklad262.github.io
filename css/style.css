@@ -228,6 +228,8 @@ select { background-image: linear-gradient(45deg, transparent 50%, var(--ink) 50
 .badge.debt { background: var(--orange); color: var(--on-primary); }
 .badge.late { background: var(--negative-bg); color: #fff; }
 .badge.ok { background: var(--primary-pale); color: var(--up); }
+.badge.order { background: var(--ink); color: var(--canvas); }
+.debt-card.order { background: var(--soft); }
 .badge.warn { background: var(--warn-bg); color: var(--warn-fg); }
 .empty { background: var(--soft); border-radius: var(--r-xl); padding: 32px 24px; text-align: center; color: var(--body); }
 .card.sage .empty, .peach .empty { background: var(--canvas); }
@@ -338,3 +340,6 @@ dialog h2 { margin-bottom: 16px; }
   .bar, .tabs, #scope, .no-print { display: none !important; }
   body { background: #fff; padding: 0; }
 }
+.tabs a { min-width: 0; }
+.tabs .dot.orders { background: var(--ink); color: var(--canvas); }
+.lead a { color: inherit; }
